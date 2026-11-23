@@ -44,7 +44,6 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsSer
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2_grpc import add_LogsServiceServicer_to_server
 from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceResponse
 from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2_grpc import add_MetricsServiceServicer_to_server
-from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceResponse
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2_grpc import add_TraceServiceServicer_to_server
 import requests
 from yarl import URL
@@ -87,9 +86,11 @@ from .trace_checks import CheckTracePeerService
 from .trace_checks import CheckTraceStallAsync
 from .tracerflare import TracerFlareEvent
 from .tracerflare import v1_decode as v1_tracerflare_decode
+from .traces_otlp import OTLPTracePayload
 from .traces_otlp import OTLPTracesGRPCServicer
 from .traces_otlp import TRACES_ENDPOINT
 from .traces_otlp import decode_traces_request
+from .traces_otlp import traces_response
 from .tracestats import decode_v06 as tracestats_decode_v06
 from .tracestats import v06StatsPayload
 from .vcr_proxy import proxy_request
@@ -457,6 +458,9 @@ class Agent:
         # Called with (path, body, content type) for every LLMObs span or update payload received,
         # whether or not it's forwarded to Datadog. ``body`` is already decompressed.
         self.llmobs_payload_listener: Optional[Callable[[str, bytes, str], None]] = None
+        # Called once during ingestion, with normalized traces and their stored request/session context.
+        # Extensions may convert the payload here; session queries never call this hook again.
+        self.otlp_trace_listener: Optional[Callable[[Request, OTLPTracePayload], None]] = None
 
     async def traces(self) -> TraceMap:
         """Return the traces stored by the agent in the order in which they
@@ -1016,7 +1020,10 @@ class Agent:
         )
 
     async def handle_v1_traces_otlp(self, request: Request) -> web.Response:
-        traces_data = self._decode_v1_traces_otlp(request)
+        try:
+            traces_data = self._decode_v1_traces_otlp(request)
+        except web.HTTPBadRequest as error:
+            return traces_response(request.content_type, status=400, error_message=error.text)
         num_resource_spans = len(traces_data.get("resource_spans", []))
         total_spans = sum(
             len(scope_span.get("spans", []))
@@ -1028,9 +1035,13 @@ class Agent:
             num_resource_spans,
             total_spans,
         )
-        return web.Response(
-            body=ExportTraceServiceResponse().SerializeToString(), status=200, content_type="application/x-protobuf"
-        )
+        if self.otlp_trace_listener is not None:
+            try:
+                self.otlp_trace_listener(request, traces_data)
+            except Exception:
+                log.exception("Failed to process decoded OTLP traces")
+                return traces_response(request.content_type, status=500, error_message="Failed to process OTLP traces")
+        return traces_response(request.content_type)
 
     async def handle_v07_remoteconfig(self, request: Request) -> web.Response:
         """Emulates Remote Config endpoint: /v0.7/config"""
