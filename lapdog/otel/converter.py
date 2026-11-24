@@ -1,7 +1,7 @@
 """Convert normalized OTLP batches to LLMObs spans without I/O or storage.
 
 Bounded state preserves relationships across exports within each session.
-Results contain new spans, full replacements, and removed keys. Trace IDs are
+Results contain new spans and full replacements. Trace IDs are
 stable and use all 128 bits of the OTel trace ID.
 """
 
@@ -40,20 +40,18 @@ from ._model import warning
 
 _NAMESPACE = uuid.UUID("f47ac10b-58cc-4372-a567-0e02b2c3d479")
 _TraceKey = Tuple[Optional[str], str]
-_SpanKey = Tuple[str, str]
 
 
 @dataclass
 class ConversionResult:
     """Updates are complete replacements, not partial merge patches.
 
-    Callers apply removed keys first, then spans and updates. Eviction of mapper
-    state does not remove already accepted spans from a caller's store.
+    Accepted spans are never retracted. Invalid revisions produce warnings
+    and retain the last accepted data.
     """
 
     spans: List[Json] = field(default_factory=list)
     updates: List[Json] = field(default_factory=list)
-    removed: List[_SpanKey] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
 
@@ -310,6 +308,12 @@ class OTLPConverter:
         self._traces.clear()
         self.estimated_bytes = 0
 
+    def clear_session(self, session_token: Optional[str]) -> None:
+        """Forget conversion state when a test session starts again."""
+        for key in list(self._traces):
+            if key[0] == session_token:
+                self._discard(key)
+
     def _discard(self, key: _TraceKey) -> None:
         self.estimated_bytes -= self._traces.pop(key).size
 
@@ -327,21 +331,27 @@ class OTLPConverter:
         result = ConversionResult()
         warnings: Set[str] = set()
         touched: Dict[_TraceKey, _Trace] = {}
+        previous_sources: Dict[_TraceKey, Dict[str, SourceSpan]] = {}
         for source in source_spans(payload, warnings):
             key = (session_token, source.trace_id)
             state = self._traces.get(key)
             if state is None:
                 state = _Trace()
                 self._traces[key] = state
+            if source.span_id in state.emitted and (not relevant(source) or sdk_owned(source)):
+                warning(warnings, "span_revision_ignored")
+                continue
+            if key not in previous_sources:
+                previous_sources[key] = dict(state.sources)
             state.sources[source.span_id] = copy.deepcopy(source)
             state.last_seen = self.clock()
             self._traces.move_to_end(key)
             touched[key] = state
         for key, state in touched.items():
+            if _cyclic(state.sources):
+                warning(warnings, "cyclic_trace")
+                state.sources = previous_sources[key]
             mapped = _convert_trace(state, partial, warnings)
-            for span_id, old_span in state.emitted.items():
-                if span_id not in mapped:
-                    result.removed.append((old_span["trace_id"], old_span["span_id"]))
             for span_id, span in mapped.items():
                 previous = state.emitted.get(span_id)
                 if previous is None:

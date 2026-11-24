@@ -449,13 +449,25 @@ def test_generic_inference_rejects_server_and_partial_exports():
     assert mapped.spans[0]["meta"]["span"]["kind"] == "workflow"
 
 
-def test_cycles_remove_previous_outputs_without_looping():
+def test_cyclic_revisions_preserve_accepted_spans():
     converter = OTLPConverter()
     previous = converter.convert(batch(span(1))).spans[0]
     result = converter.convert(batch(span(1, parent=2), span(2, parent=1)))
     assert result.spans == result.updates == []
-    assert result.removed == [(previous["trace_id"], "1")]
     assert "otel_warning_cyclic_trace" in result.warnings
+    assert converter.convert(batch(span(1))).spans == []
+    recovered = converter.convert(batch(span(2, parent=1)))
+    assert recovered.spans[0]["parent_id"] == "1"
+    assert recovered.spans[0]["trace_id"] == previous["trace_id"]
+
+
+def test_late_ownership_marker_does_not_retract_an_accepted_span():
+    converter = OTLPConverter()
+    converter.convert(batch(span(1)))
+    result = converter.convert(batch(span(1, attributes={**CHAT, "_dd.llmobs.enabled": 1})))
+    assert result.spans == result.updates == []
+    assert "otel_warning_span_revision_ignored" in result.warnings
+    assert converter.convert(batch(span(1))).spans == []
 
 
 def test_full_width_trace_ids_and_links_do_not_collide():
