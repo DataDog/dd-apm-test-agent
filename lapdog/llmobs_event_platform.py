@@ -140,6 +140,19 @@ def extract_fields_from_tags(tags: List[str]) -> Dict[str, str]:
     return result
 
 
+def _span_identity(span: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """Use explicit trace and span IDs to identify a retry; missing IDs remain distinct."""
+    trace_id, span_id = span.get("trace_id"), span.get("span_id")
+    if any(
+        not isinstance(value, (str, int))
+        or isinstance(value, bool)
+        or str(value).strip() in ("", "0", "undefined")
+        for value in (trace_id, span_id)
+    ):
+        return None
+    return str(trace_id), str(span_id)
+
+
 DURATION_MULTIPLIERS = {
     "ns": 1,
     "us": 1_000,
@@ -1551,9 +1564,10 @@ class InMemorySpanBackend:
         self._converted_requests: Dict[Tuple[Optional[str], str, str], Any] = {}
 
     def get_llmobs_spans(self, token: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Get all LLMObs spans from stored requests."""
+        """Read the latest application spans by identity, plus coding-agent spans."""
         requests = self.agent._requests_by_session(token) if token else self.agent._requests
         all_spans: List[Dict[str, Any]] = []
+        positions: Dict[Tuple[Optional[str], str, str], int] = {}
 
         for req in requests:
             if req.get(_DECODED_SPANS_KEY) is not None or req.path in (
@@ -1572,7 +1586,17 @@ class InMemorySpanBackend:
                     for span in spans:
                         if estimate_span_cost(span):
                             self._locally_priced_spans.add(id(span))
-                    all_spans.extend(spans)
+                        identity = _span_identity(span)
+                        if identity is None:
+                            all_spans.append(span)
+                            continue
+                        key = (req.get("session_token"), *identity)
+                        previous = positions.get(key)
+                        if previous is None:
+                            positions[key] = len(all_spans)
+                            all_spans.append(span)
+                        else:
+                            all_spans[previous] = span
                     if decoded:
                         self.agent.add_request_bytes(req, sum(estimate_size(span) for span in spans))
                 except Exception as e:

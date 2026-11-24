@@ -523,9 +523,9 @@ async def test_llmobs_list_parent_children_cross_page(agent, llmobs_payload):
     assert parent["children_ids"] == ["child"]
 
 
-async def test_llmobs_list_paging_identical_span_keys(agent, llmobs_payload):
+async def test_llmobs_list_retries_replace_identical_span_keys(agent, llmobs_payload):
     llmobs_payload["spans"] = [
-        {"name": f"copy-{i}", "span_id": "same", "trace_id": "trace-1", "start_ns": 10} for i in range(3)
+        {"name": f"copy-{i}", "span_id": "same", "trace_id": "trace-1", "start_ns": time.time_ns()} for i in range(3)
     ]
     await _submit_llmobs_payload(agent, llmobs_payload)
 
@@ -541,8 +541,48 @@ async def test_llmobs_list_paging_identical_span_keys(agent, llmobs_payload):
         if not paging:
             break
 
-    assert set(names) == {"copy-0", "copy-1", "copy-2"}
-    assert len(names) == 3
+    assert names == ["copy-2"]
+
+
+async def test_application_retries_across_requests_count_once(agent, llmobs_payload):
+    llmobs_payload["spans"] = [llmobs_payload["spans"][1]]
+    for path in ("/evp_proxy/v2/api/v2/llmobs", "/evp_proxy/v4/api/v2/llmobs"):
+        assert (await _submit_llmobs_payload(agent, llmobs_payload, path=path)).status == 200
+    data = await _list_llmobs(agent)
+    assert data["hitCount"] == 1
+    span = data["result"]["events"][0]["event"]["custom"]
+    assert span["trace"]["input_tokens"] == 5
+    assert span["trace"]["output_tokens"] == 10
+
+
+async def test_application_retry_replaces_full_span(agent, llmobs_payload):
+    llmobs_payload["spans"] = [llmobs_payload["spans"][1]]
+    assert (await _submit_llmobs_payload(agent, llmobs_payload)).status == 200
+    revised = llmobs_payload["spans"][0]
+    revised["name"] = "revised"
+    revised["metrics"] = {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10}
+    revised["meta"].pop("output")
+    assert (await _submit_llmobs_payload(agent, llmobs_payload)).status == 200
+    events = (await _list_llmobs(agent))["result"]["events"]
+    assert len(events) == 1
+    stored = events[0]["event"]["custom"]
+    assert stored["name"] == "revised"
+    assert stored["metrics"]["input_tokens"] == 7
+    assert stored["meta"]["output"] == {}
+
+
+async def test_application_spans_with_different_identities_stay_distinct(agent, llmobs_payload):
+    original = llmobs_payload["spans"][1]
+    llmobs_payload["spans"] = [
+        original,
+        {**original, "span_id": "different-span"},
+        {**original, "trace_id": "different-trace"},
+    ]
+    assert (await _submit_llmobs_payload(agent, llmobs_payload)).status == 200
+    data = await _list_llmobs(agent)
+    assert data["hitCount"] == 3
+    identities = {(event["event"]["custom"]["trace_id"], event["id"]) for event in data["result"]["events"]}
+    assert len(identities) == 3
 
 
 async def test_llmobs_list_paging_ascending_and_from(agent, llmobs_payload):

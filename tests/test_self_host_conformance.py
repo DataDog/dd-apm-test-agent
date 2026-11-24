@@ -29,8 +29,6 @@ _EXCLUDED = {
     "test_llmobs_list_merges_evp_and_meta_struct_spans": _V04_TRACES,
     "test_llmobs_list_returns_spans_from_v04_meta_struct": _V04_TRACES,
     "test_llmobs_list_parent_children_cross_page": _EPOCH_TIMESTAMPS,
-    # Also: spans are unique per (trace_id, span_id) in ClickHouse, so re-sent copies replace each other.
-    "test_llmobs_list_paging_identical_span_keys": _EPOCH_TIMESTAMPS,
 }
 
 for _name in dir(evp):
