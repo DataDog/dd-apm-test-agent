@@ -314,6 +314,20 @@ class OTLPConverter:
             if key[0] == session_token:
                 self._discard(key)
 
+    def stage(self, payload: Json, session_token: Optional[str] = None) -> Tuple["OTLPConverter", ConversionResult]:
+        """Convert on a copy; accept the returned converter only after storage succeeds.
+
+        Copy only traces in this batch. Unchanged traces share their state until
+        a later batch touches them, keeping retry handling within the same limits.
+        """
+        staged = copy.copy(self)
+        staged._traces = self._traces.copy()
+        keys = {(session_token, source.trace_id) for source in source_spans(payload, set())}
+        for key in keys:
+            if key in staged._traces:
+                staged._traces[key] = copy.deepcopy(staged._traces[key])
+        return staged, staged.convert(payload, session_token=session_token)
+
     def _discard(self, key: _TraceKey) -> None:
         self.estimated_bytes -= self._traces.pop(key).size
 

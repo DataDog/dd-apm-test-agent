@@ -28,12 +28,14 @@ from .retention import ServerState
 from .schema import ensure_schema
 from .store import ClickHouseSpanBackend
 
+
 log = logging.getLogger(__name__)
 
 CONFIG_KEY = "lapdog_server_config"
 STATE_KEY = "lapdog_server_state"
 STORE_KEY = "lapdog_server_store"
 ENFORCER_KEY = "lapdog_server_enforcer"
+INTAKE_KEY = "lapdog_server_intake"
 
 _Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 
@@ -82,7 +84,7 @@ class AdminAPI:
             {
                 "version": _version(),
                 "mode": "server",
-                "endpoints": ["/evp_proxy/v2/", "/evp_proxy/v4/"],
+                "endpoints": ["/evp_proxy/v2/", "/evp_proxy/v4/", "/v1/traces"],
                 "retention_days": self.state.settings.retention_days,
             }
         )
@@ -156,6 +158,7 @@ def make_server_app(
     app[STATE_KEY] = state
     app[STORE_KEY] = store
     app[ENFORCER_KEY] = enforcer
+    app[INTAKE_KEY] = intake
     app.add_routes(admin.get_routes())
     app.add_routes(intake.get_routes())
     app.add_routes(query_api.get_routes())
@@ -173,6 +176,7 @@ def make_server_app(
         for task in tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
+        intake.otlp_converter.clear()
         await client.close()
 
     app.cleanup_ctx.append(lifecycle)
