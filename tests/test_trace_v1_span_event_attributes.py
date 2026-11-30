@@ -163,6 +163,44 @@ def test_event_attribute_key_value_list_is_json_string():
     assert json.loads(decoded["string_value"]) == {"n": 1, "s": "x"}
 
 
+def test_event_key_value_list_json_does_not_depend_on_key_order():
+    nested = [
+        "z",
+        V1AnyValueKeys.INT,
+        1,
+        "a",
+        V1AnyValueKeys.KEY_VALUE_LIST,
+        ["y", V1AnyValueKeys.INT, 2, "b", V1AnyValueKeys.INT, 3],
+    ]
+    reordered = [
+        "a",
+        V1AnyValueKeys.KEY_VALUE_LIST,
+        ["b", V1AnyValueKeys.INT, 3, "y", V1AnyValueKeys.INT, 2],
+        "z",
+        V1AnyValueKeys.INT,
+        1,
+    ]
+    attrs = [
+        "kv",
+        V1AnyValueKeys.KEY_VALUE_LIST,
+        nested,
+        "arr",
+        V1AnyValueKeys.ARRAY,
+        [V1AnyValueKeys.KEY_VALUE_LIST, nested],
+    ]
+    reordered_attrs = [
+        "kv",
+        V1AnyValueKeys.KEY_VALUE_LIST,
+        reordered,
+        "arr",
+        V1AnyValueKeys.ARRAY,
+        [V1AnyValueKeys.KEY_VALUE_LIST, reordered],
+    ]
+    decoded = _decode_single_event_attributes(attrs)
+    assert decoded == _decode_single_event_attributes(reordered_attrs)
+    assert decoded["kv"]["string_value"] == '{"a": {"b": 3, "y": 2}, "z": 1}'
+
+
 def test_event_array_non_scalar_items_are_string_values():
     attrs = [
         "arr",

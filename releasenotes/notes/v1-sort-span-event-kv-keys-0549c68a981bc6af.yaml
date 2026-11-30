@@ -1,0 +1,4 @@
+---
+fixes:
+  - |
+    v1 key-value lists exposed as JSON strings in span event attributes now have sorted keys, so snapshots no longer depend on the key order the tracer encoded.
