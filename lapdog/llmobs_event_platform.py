@@ -3,9 +3,11 @@
 import base64
 import binascii
 from collections import defaultdict
+import copy
 from datetime import datetime
 import json
 import logging
+import math
 import re
 import statistics
 import time
@@ -90,6 +92,339 @@ def _resolve_span_kind(span: Dict[str, Any]) -> str:
         if isinstance(flat, str) and flat:
             return flat
     return "llm"
+
+
+def _first_present(item: Dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in item:
+            return item[key]
+    return None
+
+
+def _otel_value(value: Dict[str, Any]) -> Any:
+    if not isinstance(value, dict):
+        return value
+    for key in ("stringValue", "string_value"):
+        if key in value:
+            return value[key]
+    for key in ("intValue", "int_value"):
+        if key in value:
+            raw = value[key]
+            try:
+                return int(raw)
+            except (TypeError, ValueError, OverflowError):
+                return raw
+    for key in ("doubleValue", "double_value"):
+        if key in value:
+            raw = value[key]
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                return raw
+    for key in ("boolValue", "bool_value"):
+        if key in value:
+            return value[key]
+    array_value = _first_present(value, "arrayValue", "array_value")
+    if isinstance(array_value, dict):
+        return [_otel_value(v) for v in _first_present(array_value, "values") or []]
+    kvlist_value = _first_present(value, "kvlistValue", "kvlist_value")
+    if isinstance(kvlist_value, dict):
+        return _otel_attributes_to_dict(_first_present(kvlist_value, "values") or [])
+    return value
+
+
+def _otel_attributes_to_dict(attributes: List[Dict[str, Any]]) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for attr in attributes:
+        key = attr.get("key")
+        if not key:
+            continue
+        value = _first_present(attr, "value")
+        result[str(key)] = _otel_value(value)
+    return result
+
+
+def _otel_ns(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _metric_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _metric_float(value: Any) -> float:
+    try:
+        result = float(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return result if math.isfinite(result) else 0.0
+
+
+_COPILOT_SPAN_KINDS = {
+    "chat": "llm",
+    "text_completion": "llm",
+    "generate_content": "llm",
+    "embeddings": "embedding",
+    "execute_tool": "tool",
+    "invoke_agent": "agent",
+    "create_agent": "agent",
+}
+_COPILOT_SOURCE_TAG = "source:github-copilot-otel"
+
+
+def _is_copilot_otlp(resource_attrs: Dict[str, Any], span_attrs: Dict[str, Any]) -> bool:
+    return (
+        resource_attrs.get("service.name") == "github-copilot-cli"
+        or resource_attrs.get("agent.framework") == "github-copilot"
+        or any(key.startswith("github.copilot.") for key in span_attrs)
+    )
+
+
+def _copilot_trace_session_id(trace_id: str, span_attributes: List[Dict[str, Any]]) -> str:
+    for key in ("gen_ai.conversation.id", "github.copilot.interaction_id"):
+        for attributes in span_attributes:
+            value = str(attributes.get(key) or "")
+            if value:
+                return value
+    return trace_id
+
+
+def _copilot_child_span(
+    otel_span: Dict[str, Any],
+    resource_attrs: Dict[str, Any],
+    span_attrs: Dict[str, Any],
+    session_id: str,
+    root_span_id: str,
+) -> Dict[str, Any]:
+    trace_id = str(_first_present(otel_span, "traceId", "trace_id") or "")
+    span_id = str(_first_present(otel_span, "spanId", "span_id") or "")
+    parent_id = str(_first_present(otel_span, "parentSpanId", "parent_span_id") or "") or root_span_id
+    start_ns = _otel_ns(_first_present(otel_span, "startTimeUnixNano", "start_time_unix_nano"))
+    end_ns = _otel_ns(_first_present(otel_span, "endTimeUnixNano", "end_time_unix_nano"))
+    model = str(span_attrs.get("gen_ai.response.model") or span_attrs.get("gen_ai.request.model") or "copilot")
+    provider = str(span_attrs.get("gen_ai.provider.name") or "github")
+    input_tokens = _metric_int(span_attrs.get("gen_ai.usage.input_tokens"))
+    output_tokens = _metric_int(span_attrs.get("gen_ai.usage.output_tokens"))
+    cache_write_key = "gen_ai.usage.cache_write.input_tokens"
+    if cache_write_key in span_attrs:
+        cache_write = _metric_int(span_attrs[cache_write_key])
+    else:
+        cache_write = _metric_int(span_attrs.get("gen_ai.usage.cache_creation.input_tokens"))
+    cache_read = _metric_int(span_attrs.get("gen_ai.usage.cache_read.input_tokens"))
+    cost = _metric_float(span_attrs.get("github.copilot.cost"))
+    hostname = str(resource_attrs.get("host.name") or "")
+    service = str(resource_attrs.get("service.name") or "github-copilot-cli")
+    otel_status = _first_present(otel_span, "status") or {}
+    status_code = _first_present(otel_status, "code") if isinstance(otel_status, dict) else None
+    is_error = status_code in (2, "2", "ERROR", "STATUS_CODE_ERROR")
+    error_message = str(_first_present(otel_status, "message") or "") if isinstance(otel_status, dict) else ""
+    span_kind = _COPILOT_SPAN_KINDS.get(str(span_attrs.get("gen_ai.operation.name") or ""), "llm")
+    meta = {
+        "span": {"kind": span_kind},
+        "model_name": model,
+        "model_provider": provider,
+        "input": {"messages": []},
+        "output": {"messages": []},
+        "metadata": {
+            "operation_name": span_attrs.get("gen_ai.operation.name"),
+            "finish_reasons": span_attrs.get("gen_ai.response.finish_reasons"),
+            "response_id": span_attrs.get("gen_ai.response.id"),
+            "server_duration": span_attrs.get("github.copilot.server_duration"),
+            "turn_id": span_attrs.get("github.copilot.turn_id"),
+            "interaction_id": span_attrs.get("github.copilot.interaction_id"),
+        },
+    }
+    if is_error:
+        meta["error"] = {"message": error_message}
+
+    return {
+        "span_id": span_id,
+        "trace_id": trace_id,
+        "parent_id": parent_id,
+        "name": str(_first_present(otel_span, "name") or model),
+        "status": "error" if is_error else "ok",
+        "start_ns": start_ns,
+        "duration": max(0, end_ns - start_ns),
+        "ml_app": "github-copilot-cli",
+        "service": service,
+        "env": "local",
+        "session_id": session_id,
+        "hostname": hostname,
+        "tags": [
+            "ml_app:github-copilot-cli",
+            f"service:{service}",
+            "env:local",
+            _COPILOT_SOURCE_TAG,
+            "language:javascript",
+            f"session_id:{session_id}",
+            "agent.framework:github-copilot",
+            "agent.runtime:cli",
+        ],
+        "meta": meta,
+        "metrics": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+            "cache_read_input_tokens": cache_read,
+            "cache_write_input_tokens": cache_write,
+            "estimated_total_cost": cost,
+        },
+    }
+
+
+def _copilot_root_span(session_id: str, trace_id: str, spans: List[Dict[str, Any]]) -> Dict[str, Any]:
+    start_ns = min((span.get("start_ns", 0) for span in spans if span.get("start_ns")), default=0)
+    end_ns = max((span.get("start_ns", 0) + span.get("duration", 0) for span in spans), default=start_ns)
+    model_names = sorted(
+        {span.get("meta", {}).get("model_name") for span in spans if span.get("meta", {}).get("model_name")}
+    )
+
+    return {
+        "span_id": f"copilot-session-{trace_id}",
+        "trace_id": trace_id,
+        "parent_id": "undefined",
+        "name": "GitHub Copilot CLI session",
+        "status": "error" if any(span.get("status") == "error" for span in spans) else "ok",
+        "start_ns": start_ns,
+        "duration": max(0, end_ns - start_ns),
+        "ml_app": "github-copilot-cli",
+        "service": "github-copilot-cli",
+        "env": "local",
+        "session_id": session_id,
+        "tags": [
+            "ml_app:github-copilot-cli",
+            "service:github-copilot-cli",
+            "env:local",
+            _COPILOT_SOURCE_TAG,
+            "language:javascript",
+            f"session_id:{session_id}",
+            "agent.framework:github-copilot",
+            "agent.runtime:cli",
+        ],
+        "meta": {
+            "span": {"kind": "agent"},
+            "input": {"value": "GitHub Copilot CLI"},
+            "output": {"value": ""},
+            "metadata": {"models": model_names},
+        },
+        "metrics": {},
+    }
+
+
+def _dedupe_copilot_parent_metrics(spans: List[Dict[str, Any]]) -> None:
+    spans_by_id = {str(span.get("span_id") or ""): span for span in spans}
+    children_by_id: Dict[str, List[str]] = defaultdict(list)
+    metrics_by_span_id: Dict[str, Dict[str, Any]] = {}
+    for span_id, span in spans_by_id.items():
+        parent_id = str(span.get("parent_id") or "")
+        if parent_id in spans_by_id:
+            children_by_id[parent_id].append(span_id)
+        metrics_by_span_id[span_id] = dict(span.get("metrics", {}))
+
+    visited = set()
+    visiting = set()
+
+    def has_cycle(span_id: str) -> bool:
+        if span_id in visiting:
+            return True
+        if span_id in visited:
+            return False
+        visiting.add(span_id)
+        cyclic = any(has_cycle(child_id) for child_id in children_by_id.get(span_id, []))
+        visiting.remove(span_id)
+        visited.add(span_id)
+        return cyclic
+
+    if any(has_cycle(span_id) for span_id in spans_by_id):
+        return
+
+    # total_tokens is derived from input/output below, so it stays consistent when only one is deduplicated.
+    metric_keys = (
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_write_input_tokens",
+        "estimated_total_cost",
+    )
+    keys_to_clear: Dict[str, List[str]] = defaultdict(list)
+    for key in metric_keys:
+        subtree_totals: Dict[str, Any] = {}
+
+        def subtree_total(span_id: str) -> Any:
+            if span_id in subtree_totals:
+                return subtree_totals[span_id]
+            own_value = metrics_by_span_id.get(span_id, {}).get(key, 0)
+            descendant_total = sum(subtree_total(child_id) for child_id in children_by_id.get(span_id, []))
+            if own_value and _same_metric_value(key, own_value, descendant_total):
+                keys_to_clear[span_id].append(key)
+                total = descendant_total
+            else:
+                total = own_value + descendant_total
+            subtree_totals[span_id] = total
+            return total
+
+        for span_id in spans_by_id:
+            subtree_total(span_id)
+
+    for span_id, keys in keys_to_clear.items():
+        for key in keys:
+            spans_by_id[span_id].get("metrics", {})[key] = 0
+    for span in spans_by_id.values():
+        metrics = span.get("metrics", {})
+        metrics["total_tokens"] = metrics.get("input_tokens", 0) + metrics.get("output_tokens", 0)
+
+
+def _same_metric_value(key: str, own_value: Any, descendant_total: Any) -> bool:
+    if key == "estimated_total_cost":
+        # Costs are summed as floats, so 0.1 + 0.2 must still match a parent cost of 0.3.
+        return math.isclose(own_value, descendant_total, rel_tol=1e-9, abs_tol=1e-12)
+    return bool(own_value == descendant_total)
+
+
+def extract_copilot_spans_from_otlp_traces(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Convert GitHub Copilot OTLP GenAI spans into LLMObs UI spans."""
+    raw_spans_by_trace: Dict[str, Dict[str, Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]]] = defaultdict(dict)
+    resource_spans = _first_present(payload, "resourceSpans", "resource_spans") or []
+    for resource_span in resource_spans:
+        resource = _first_present(resource_span, "resource") or {}
+        resource_attrs = _otel_attributes_to_dict(_first_present(resource, "attributes") or [])
+        scope_spans = _first_present(resource_span, "scopeSpans", "scope_spans") or []
+        for scope_span in scope_spans:
+            for otel_span in _first_present(scope_span, "spans") or []:
+                span_attrs = _otel_attributes_to_dict(_first_present(otel_span, "attributes") or [])
+                if not _is_copilot_otlp(resource_attrs, span_attrs):
+                    continue
+                trace_id = str(_first_present(otel_span, "traceId", "trace_id") or "")
+                span_id = str(_first_present(otel_span, "spanId", "span_id") or "")
+                if not trace_id or not span_id:
+                    continue
+                raw_spans_by_trace[trace_id][span_id] = (otel_span, resource_attrs, span_attrs)
+
+    spans: List[Dict[str, Any]] = []
+    for trace_id, raw_spans_by_id in raw_spans_by_trace.items():
+        raw_spans = list(raw_spans_by_id.values())
+        session_id = _copilot_trace_session_id(trace_id, [item[2] for item in raw_spans])
+        root_span_id = f"copilot-session-{trace_id}"
+        child_spans = [
+            _copilot_child_span(otel_span, resource_attrs, span_attrs, session_id, root_span_id)
+            for otel_span, resource_attrs, span_attrs in raw_spans
+        ]
+        _dedupe_copilot_parent_metrics(child_spans)
+        root_span = _copilot_root_span(session_id, trace_id, child_spans)
+        root_id = root_span["span_id"]
+        child_ids = {span.get("span_id") for span in child_spans}
+        for span in child_spans:
+            if span.get("parent_id") not in child_ids:
+                span["parent_id"] = root_id
+        spans.append(root_span)
+        spans.extend(child_spans)
+    return spans
 
 
 def remap_sdk_span_to_ui_format(span: Dict[str, Any], event_ml_app: str = "") -> Dict[str, Any]:
@@ -487,6 +822,18 @@ def count_failed_evaluations(span: Dict[str, Any]) -> int:
     return sum(1 for metric in evaluation.values() if isinstance(metric, dict) and metric.get("assessment") == "fail")
 
 
+def _counts_toward_trace_usage(span: Dict[str, Any]) -> bool:
+    """Whether a span's usage metrics belong in the @trace.* token and cost rollups.
+
+    Only LLM spans count, because parent spans usually repeat their children's
+    usage. Copilot conversion already zeroes usage a parent repeats, so any usage
+    left on a Copilot agent or tool span is its own and still counts.
+    """
+    if span.get("meta", {}).get("span", {}).get("kind") == "llm":
+        return True
+    return _COPILOT_SOURCE_TAG in (span.get("tags") or [])
+
+
 def _build_trace_aggregates(
     all_spans: List[Dict[str, Any]],
 ) -> Dict[str, Dict[str, Any]]:
@@ -501,7 +848,7 @@ def _build_trace_aggregates(
 
     result: Dict[str, Dict[str, Any]] = {}
     for tid, trace_spans in by_trace.items():
-        llm_spans = [span for span in trace_spans if span.get("meta", {}).get("span", {}).get("kind") == "llm"]
+        llm_spans = [span for span in trace_spans if _counts_toward_trace_usage(span)]
         num_evaluations_failed = sum(count_failed_evaluations(span) for span in trace_spans)
         number_of_errors = sum(1 for span in trace_spans if span.get("status") == "error")
         result[tid] = {
@@ -1480,7 +1827,11 @@ def _filtered(
 VALUE_COUNT_AGGREGATION = "__lapdog_value_count"
 
 
-def _aggregate_group_metrics(group_spans: List[Dict[str, Any]], compute_list: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _aggregate_group_metrics(
+    group_spans: List[Dict[str, Any]],
+    compute_list: List[Dict[str, Any]],
+    trace_aggregates: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     """Compute one aggregate group's metrics. ``group_spans`` is sorted desc by start_ns."""
     latest_span = group_spans[0]
     earliest_span = group_spans[-1]
@@ -1494,15 +1845,22 @@ def _aggregate_group_metrics(group_spans: List[Dict[str, Any]], compute_list: Li
             if aggregation == "count":
                 metrics[output] = len(group_spans)
             elif aggregation == "earliest":
-                _val = get_span_field_value(earliest_span, metric_field)
+                _val = _resolve_field_value(earliest_span, metric_field, trace_aggregates)
                 metrics[output] = "" if _val is None else str(_val)
             elif aggregation == "latest":
-                _val = get_span_field_value(latest_span, metric_field)
+                _val = _resolve_field_value(latest_span, metric_field, trace_aggregates)
                 metrics[output] = "" if _val is None else str(_val)
             elif aggregation in ("min", "max", "sum", "avg", VALUE_COUNT_AGGREGATION):
                 numeric_values = []
-                for s in group_spans:
-                    v = get_span_field_value(s, metric_field)
+                value_spans = group_spans
+                if metric_field.startswith("trace."):
+                    # Trace rollups are one value per trace; count each trace once.
+                    unique_traces: Dict[str, Dict[str, Any]] = {}
+                    for span in group_spans:
+                        unique_traces.setdefault(str(span.get("trace_id") or ""), span)
+                    value_spans = list(unique_traces.values())
+                for s in value_spans:
+                    v = _resolve_field_value(s, metric_field, trace_aggregates)
                     try:
                         if v is None or v == "":
                             continue
@@ -1529,7 +1887,7 @@ def _aggregate_group_metrics(group_spans: List[Dict[str, Any]], compute_list: Li
             sorted_spans = group_spans if sort_order == "desc" else list(reversed(group_spans))
             rows = []
             for s in sorted_spans:
-                row = [str(get_span_field_value(s, col.lstrip("@")) or "") for col in columns]
+                row = [str(_resolve_field_value(s, col.lstrip("@"), trace_aggregates) or "") for col in columns]
                 rows.append(row)
             metrics[output] = rows
     return metrics
@@ -1547,11 +1905,15 @@ class InMemorySpanBackend:
         self.agent = agent
         self._locally_priced_spans: Set[int] = set()
         self._claude_hooks_api: Optional["ClaudeHooksAPI"] = None
+        # Copilot spans are rebuilt from OTLP on every read, so accepted updates are replayed onto them.
+        self._copilot_span_updates: Dict[str, List[Dict[str, Any]]] = {}
+        self._copilot_span_ids: Set[int] = set()
 
     def get_llmobs_spans(self, token: Optional[str] = None) -> List[Dict[str, Any]]:
         """Get all LLMObs spans from stored requests."""
         requests = self.agent._requests_by_session(token) if token else self.agent._requests
         all_spans: List[Dict[str, Any]] = []
+        copilot_resource_spans: List[Dict[str, Any]] = []
 
         for req in requests:
             if req.path in ("/evp_proxy/v2/api/v2/llmobs", "/evp_proxy/v4/api/v2/llmobs"):
@@ -1572,12 +1934,38 @@ class InMemorySpanBackend:
                         self.agent.add_request_bytes(req, sum(estimate_size(span) for span in spans))
                 except Exception as e:
                     log.warning(f"Failed to extract spans from request: {e}")
+            elif req.path == "/v1/traces":
+                try:
+                    traces_data = self.agent._decode_v1_traces_otlp(req)
+                    copilot_resource_spans.extend(_first_present(traces_data, "resourceSpans", "resource_spans") or [])
+                except Exception as e:
+                    log.warning(f"Failed to extract Copilot spans from OTLP request: {e}")
+
+        copilot_spans = (
+            extract_copilot_spans_from_otlp_traces({"resourceSpans": copilot_resource_spans})
+            if copilot_resource_spans
+            else []
+        )
+        self._replay_copilot_span_updates(copilot_spans, prune=token is None)
+        all_spans.extend(copilot_spans)
 
         if self._claude_hooks_api:
             all_spans.extend(self._claude_hooks_api._assembled_spans)
 
         all_spans.sort(key=lambda s: s.get("start_ns", 0), reverse=True)
         return all_spans
+
+    def _replay_copilot_span_updates(self, copilot_spans: List[Dict[str, Any]], prune: bool) -> None:
+        self._copilot_span_ids = {id(span) for span in copilot_spans}
+        if prune:
+            live_ids = {str(span.get("span_id")) for span in copilot_spans}
+            for span_id in list(self._copilot_span_updates):
+                if span_id not in live_ids:
+                    del self._copilot_span_updates[span_id]
+        for span in copilot_spans:
+            locally_priced = False
+            for update in self._copilot_span_updates.get(str(span.get("span_id")), []):
+                locally_priced = merge_priced_span_update(copy.deepcopy(update), span, locally_priced)
 
     def forget_requests(self, requests: List[Any]) -> None:
         """Release bookkeeping for decoded spans of requests the agent evicted."""
@@ -1599,6 +1987,11 @@ class InMemorySpanBackend:
             sid = update.get("span_id")
             existing = span_index.get(sid)
             if existing:
+                if id(existing) in self._copilot_span_ids:
+                    # Applied on the next read, which rebuilds Copilot spans from OTLP.
+                    self._copilot_span_updates.setdefault(str(sid), []).append(update)
+                    updated += 1
+                    continue
                 if merge_priced_span_update(update, existing, id(existing) in self._locally_priced_spans):
                     self._locally_priced_spans.add(id(existing))
                 else:
@@ -1626,14 +2019,16 @@ class InMemorySpanBackend:
         )
 
     async def aggregate(self, request: AggregateRequest) -> AggregateResult:
-        spans = _filtered(self.get_llmobs_spans(), request.query, request.time_window)
+        all_spans = self.get_llmobs_spans()
+        trace_aggregates = _build_trace_aggregates(all_spans)
+        spans = _filtered(all_spans, request.query, request.time_window)
 
         # Group spans (spans are already sorted desc by start_ns)
         groups: Dict[str, List[Dict[str, Any]]] = {}
         group_order: List[str] = []
         for span in spans:
             field = request.group_by_field
-            key = str(get_span_field_value(span, field) or "") if field else ""
+            key = str(_resolve_field_value(span, field, trace_aggregates) or "") if field else ""
             if key not in groups:
                 groups[key] = []
                 group_order.append(key)
@@ -1651,7 +2046,9 @@ class InMemorySpanBackend:
         group_order = group_order[: request.limit]
         edge = 0 if request.sort_order == "desc" else -1
         return AggregateResult(
-            groups=[(key, _aggregate_group_metrics(groups[key], request.compute)) for key in group_order],
+            groups=[
+                (key, _aggregate_group_metrics(groups[key], request.compute, trace_aggregates)) for key in group_order
+            ],
             has_more=has_more,
             order_ns={key: int(groups[key][edge].get("start_ns", 0) or 0) for key in group_order},
             span_range_ns={
