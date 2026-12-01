@@ -2,4 +2,5 @@
 features:
   - |
     Add `lapdog copilot` support for launching GitHub Copilot CLI with native
-    OpenTelemetry export to Lapdog.
+    OpenTelemetry export to Lapdog. Copilot spans stay local; `lapdog --forward
+    copilot` is rejected.

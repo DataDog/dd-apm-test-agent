@@ -59,6 +59,13 @@ def _run_copilot(args: Optional[List[str]] = None, launch_bin: Optional[str] = N
 
 def cmd_copilot(sub_cmd_args: List[str], forward_data: bool, launch_bin: Optional[str] = None) -> None:
     """Ensure lapdog is running, then launch GitHub Copilot CLI with OTel tracing."""
+    if forward_data:
+        # Copilot spans are converted from stored OTLP only when Lapdog is queried, so nothing would be forwarded.
+        print(
+            "[lapdog] --forward is not supported for 'lapdog copilot': Copilot OpenTelemetry spans stay local.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     port = ensure_lapdog_running(forward_data, detached=True)
     if port is None:
         print("[lapdog] Could not determine lapdog port. Run 'lapdog status' for details.", file=sys.stderr)

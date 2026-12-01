@@ -233,6 +233,8 @@ than proxying model requests. It points Copilot at Lapdog's OTLP HTTP endpoint
 (`http://localhost:4318` by default, or `OTLP_HTTP_PORT` if set), preserves
 existing OTel environment variables, and sets
 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=false` by default.
+Copilot spans stay local: `lapdog --forward copilot` exits with an error, and
+Copilot spans are not forwarded even when Lapdog already runs with `--forward`.
 
 Useful flags:
 

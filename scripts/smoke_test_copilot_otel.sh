@@ -24,6 +24,10 @@ export PORT="${PORT:-${LAPDOG_PORT:-$auto_port}}"
 export LAPDOG_PORT="$PORT"
 export OTLP_HTTP_PORT="${OTLP_HTTP_PORT:-$auto_otlp_http_port}"
 export OTLP_GRPC_PORT="${OTLP_GRPC_PORT:-$auto_otlp_grpc_port}"
+# Send this run's spans to the isolated Lapdog, not to a collector configured in the caller's shell.
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:$OTLP_HTTP_PORT"
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="$OTEL_EXPORTER_OTLP_ENDPOINT/v1/traces"
+unset OTEL_EXPORTER_OTLP_PROTOCOL OTEL_EXPORTER_OTLP_TRACES_PROTOCOL
 export LAPDOG_PID_FILE="$tmpdir/lapdog.pid"
 export LAPDOG_LOG_FILE="$tmpdir/lapdog.log"
 smoke_session_id=$("$python_bin" -c 'import uuid; print(uuid.uuid4())')

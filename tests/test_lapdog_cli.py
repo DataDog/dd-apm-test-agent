@@ -1,7 +1,11 @@
 import importlib
 import json
+import os
 from pathlib import Path
+import shutil
+import socket
 import subprocess
+import sys
 from unittest import mock
 
 import pytest
@@ -169,10 +173,22 @@ def test_cmd_copilot_starts_lapdog_and_execs_copilot():
     with mock.patch("lapdog.cli.copilot.ensure_lapdog_running", return_value=8126) as ensure:
         with mock.patch("lapdog.cli.copilot.build_running_banner", return_value="banner"):
             with mock.patch("lapdog.cli.copilot._run_copilot") as run_copilot:
-                cli_copilot.cmd_copilot(["--version"], forward_data=True)
+                cli_copilot.cmd_copilot(["--version"], forward_data=False)
 
-    ensure.assert_called_once_with(True, detached=True)
+    ensure.assert_called_once_with(False, detached=True)
     run_copilot.assert_called_once_with(args=["--version"], launch_bin=None)
+
+
+def test_cmd_copilot_rejects_forward_before_starting_lapdog(capsys):
+    with mock.patch("lapdog.cli.copilot.ensure_lapdog_running") as ensure:
+        with mock.patch("lapdog.cli.copilot._run_copilot") as run_copilot:
+            with pytest.raises(SystemExit) as exc_info:
+                cli_copilot.cmd_copilot([], forward_data=True)
+
+    assert exc_info.value.code == 2
+    ensure.assert_not_called()
+    run_copilot.assert_not_called()
+    assert "--forward is not supported for 'lapdog copilot'" in capsys.readouterr().err
 
 
 def test_cmd_copilot_handles_lapdog_startup_failure(capsys):
@@ -943,6 +959,46 @@ def test_run_copilot_missing_binary_exits(monkeypatch, capsys):
 
     err = capsys.readouterr().err
     assert "'copilot' not found in PATH" in err
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="needs bash")
+def test_copilot_smoke_script_exports_to_its_isolated_lapdog(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    env_file = tmp_path / "copilot-env.txt"
+    (bin_dir / "lapdog").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = copilot ]; then env | grep "^OTEL_EXPORTER_OTLP" > "$SMOKE_ENV_FILE"; echo LAPDOG_OTEL_SMOKE; fi\n'
+    )
+    (bin_dir / "copilot").write_text("#!/usr/bin/env bash\n")
+    for stub in bin_dir.iterdir():
+        stub.chmod(0o755)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        unused_port = sock.getsockname()[1]
+    env = dict(os.environ)
+    env.update(
+        {
+            "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}",
+            "PYTHON": sys.executable,
+            "TMPDIR": str(tmp_path),
+            "SMOKE_ENV_FILE": str(env_file),
+            "PORT": str(unused_port),
+            "OTLP_HTTP_PORT": "14318",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "http://caller-collector.invalid:4318",
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://caller-collector.invalid:4318/v1/traces",
+            "OTEL_EXPORTER_OTLP_PROTOCOL": "grpc",
+        }
+    )
+    script = Path(__file__).resolve().parent.parent / "scripts" / "smoke_test_copilot_otel.sh"
+
+    # The stubbed Lapdog serves no query API, so the script fails after Copilot runs.
+    subprocess.run(["bash", str(script)], env=env, capture_output=True, timeout=60)
+
+    exported = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
+    assert exported["OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://127.0.0.1:14318"
+    assert exported["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] == "http://127.0.0.1:14318/v1/traces"
+    assert "OTEL_EXPORTER_OTLP_PROTOCOL" not in exported
 
 
 def _write_installed_plugins(home, plugins):

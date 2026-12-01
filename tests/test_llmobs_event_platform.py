@@ -1529,6 +1529,119 @@ async def test_copilot_otlp_spans_split_across_requests_share_one_tree(agent, la
     assert child["parent_id"] == "parent"
 
 
+def _copilot_child(attributes, span_id, parent_span_id=None):
+    return _single_copilot_span_payload(attributes, span_id=span_id, parent_span_id=parent_span_id)["resourceSpans"][0][
+        "scopeSpans"
+    ][0]["spans"][0]
+
+
+def _copilot_tree_payload(parent_attributes, children):
+    payload = _single_copilot_span_payload(parent_attributes, span_id="parent")
+    spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    for index, attributes in enumerate(children):
+        spans.append(_copilot_child(attributes, span_id=f"child-{index}", parent_span_id="parent"))
+    return payload
+
+
+def _operation(name):
+    return {"key": "gen_ai.operation.name", "value": {"stringValue": name}}
+
+
+def test_copilot_otlp_infinite_values_are_treated_as_malformed():
+    payload = _single_copilot_span_payload(
+        [
+            {"key": "gen_ai.usage.input_tokens", "value": {"doubleValue": "Infinity"}},
+            {"key": "gen_ai.usage.output_tokens", "value": {"doubleValue": "-Infinity"}},
+            {"key": "github.copilot.cost", "value": {"doubleValue": "Infinity"}},
+        ]
+    )
+
+    spans = extract_copilot_spans_from_otlp_traces(payload)
+    child = next(span for span in spans if span["span_id"] == "span-current")
+
+    assert child["metrics"]["input_tokens"] == 0
+    assert child["metrics"]["output_tokens"] == 0
+    assert child["metrics"]["estimated_total_cost"] == 0
+
+
+def test_copilot_otlp_span_kind_follows_operation_name():
+    payload = _copilot_tree_payload(
+        [_operation("invoke_agent")],
+        [[_operation("chat")], [_operation("execute_tool")], []],
+    )
+
+    spans = {span["span_id"]: span for span in extract_copilot_spans_from_otlp_traces(payload)}
+
+    assert spans["parent"]["meta"]["span"]["kind"] == "agent"
+    assert spans["child-0"]["meta"]["span"]["kind"] == "llm"
+    assert spans["child-1"]["meta"]["span"]["kind"] == "tool"
+    assert spans["child-2"]["meta"]["span"]["kind"] == "llm"
+
+
+def test_copilot_otlp_deduplicates_fractional_parent_cost():
+    def cost(value):
+        return {"key": "github.copilot.cost", "value": {"doubleValue": value}}
+
+    payload = _copilot_tree_payload([cost(0.3)], [[cost(0.1)], [cost(0.2)]])
+
+    spans = extract_copilot_spans_from_otlp_traces(payload)
+    parent = next(span for span in spans if span["span_id"] == "parent")
+    trace_cost = _build_trace_aggregates(spans)["trace-current"]["estimated_total_cost"]
+
+    assert parent["metrics"]["estimated_total_cost"] == 0
+    assert trace_cost == pytest.approx(0.3)
+
+
+def test_copilot_otlp_total_tokens_follow_deduplicated_input_and_output():
+    def usage(input_tokens, output_tokens):
+        return [
+            {"key": "gen_ai.usage.input_tokens", "value": {"intValue": str(input_tokens)}},
+            {"key": "gen_ai.usage.output_tokens", "value": {"intValue": str(output_tokens)}},
+        ]
+
+    payload = _copilot_tree_payload(usage(10, 5), [usage(10, 0)])
+
+    spans = extract_copilot_spans_from_otlp_traces(payload)
+    parent = next(span for span in spans if span["span_id"] == "parent")
+    rollup = _build_trace_aggregates(spans)["trace-current"]
+
+    assert parent["metrics"]["input_tokens"] == 0
+    assert parent["metrics"]["total_tokens"] == 5
+    assert rollup["input_tokens"] == 10
+    assert rollup["output_tokens"] == 5
+    assert rollup["total_tokens"] == 15
+
+
+def test_copilot_otlp_trace_rollup_keeps_agent_only_usage():
+    payload = _copilot_tree_payload(
+        [_operation("invoke_agent"), {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "7"}}],
+        [[_operation("chat"), {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "3"}}]],
+    )
+
+    spans = extract_copilot_spans_from_otlp_traces(payload)
+    rollup = _build_trace_aggregates(spans)["trace-current"]
+
+    assert rollup["input_tokens"] == 3
+    assert rollup["output_tokens"] == 7
+    assert rollup["total_tokens"] == 10
+
+
+async def test_copilot_span_updates_survive_later_reads(agent, lapdog_otlp_client):
+    payload = _single_copilot_span_payload([{"key": "gen_ai.usage.input_tokens", "value": {"intValue": "10"}}])
+    assert (await lapdog_otlp_client.post("/v1/traces", json=payload)).status == 200
+    api = agent.app["llmobs_event_platform_api"]
+    assert any(span["span_id"] == "span-current" for span in api.get_llmobs_spans())
+
+    update = {"spans": [{"span_id": "span-current", "metrics": {"output_tokens": 4}, "tags": ["reviewed:yes"]}]}
+    assert api.update_spans(json.dumps(update).encode(), "application/json") == 1
+
+    for _ in range(2):
+        span = next(span for span in api.get_llmobs_spans() if span["span_id"] == "span-current")
+        assert span["metrics"]["output_tokens"] == 4
+        assert span["metrics"]["input_tokens"] == 10
+        assert "reviewed:yes" in span["tags"]
+
+
 async def test_llmobs_cors_headers(agent):
     resp = await agent.post(
         "/api/unstable/llm-obs-query-rewriter/list?type=llmobs",
