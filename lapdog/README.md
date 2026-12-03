@@ -24,6 +24,7 @@ want to know what `lapdog start` actually does).
   - [From source](#from-source)
 - [Claude Code plugin](#claude-code-plugin)
 - [Quickstart](#quickstart)
+- [OpenTelemetry application traces](#opentelemetry-application-traces)
 - [What lapdog touches on your machine](#what-lapdog-touches-on-your-machine)
 - [Uninstallation](#uninstallation)
 
@@ -254,6 +255,34 @@ from the coding agent's working directory), so the two tags always describe the
 same repository. Because the tagged SHA flips the instant a commit lands, you
 can see *when* commits happen during a session and filter/group traces by
 commit. If the working directory is not a git repository, the tag is omitted.
+
+---
+
+## OpenTelemetry application traces
+
+Point your app's OTLP trace exporter at a running Lapdog receiver:
+
+| Receiver | Protocol | Trace endpoint (default ports) |
+| --- | --- | --- |
+| Local (`lapdog start`) | HTTP/protobuf or HTTP/JSON | `http://127.0.0.1:4318/v1/traces` |
+| Local (`lapdog start`) | gRPC | `http://127.0.0.1:4317` |
+| [Self-hosted](../README.md#self-hosted-lapdog-server) | HTTP/protobuf or HTTP/JSON | `http://<lapdog-host>:8126/v1/traces` |
+
+For local development:
+
+```bash
+export OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces
+```
+
+For self-hosting, set the endpoint to `http://<lapdog-host>:8126/v1/traces`
+(or the HTTPS URL of your proxy). Self-hosted intake supports HTTP only.
+Use your configured port if you changed the defaults. The trace-specific HTTP
+endpoint must include `/v1/traces`; gRPC uses no path.
+
+Your app must initialize its OTel instrumentation, tracer provider, and exporter.
+Lapdog converts supported AI spans to LLM Observability spans for display in the
+dashboard and, when configured, forwarding.
 
 ---
 
