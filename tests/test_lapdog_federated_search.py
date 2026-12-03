@@ -326,7 +326,7 @@ async def test_list_accepts_an_inclusive_from_cursor(federated):
     assert _ids(again) == ["local-2", "fwd-1", "local-1"]
 
 
-async def test_paging_keeps_repeated_copies_of_a_span(lapdog_agent, self_hosted_server):
+async def test_paging_counts_retried_spans_once(lapdog_agent, self_hosted_server):
     now = time.time_ns()
     for _ in range(3):
         await _post_to_laptop(lapdog_agent, _span("dup", now - 3_000))
@@ -338,12 +338,12 @@ async def test_paging_keeps_repeated_copies_of_a_span(lapdog_agent, self_hosted_
     seen = []
     paging = None
     for _ in range(10):
-        response = await _list(lapdog_agent, limit=2, **({"paging": paging} if paging else {}))
+        response = await _list(lapdog_agent, limit=1, **({"paging": paging} if paging else {}))
         seen += _ids(response)
         paging = response["result"].get("paging")
         if not paging:
             break
-    assert seen == ["new", "dup", "dup", "dup"]
+    assert seen == ["new", "dup"]
 
 
 async def test_facets_and_grouped_scalars_complete_values_cut_off_on_one_side(federated, self_hosted_server):
@@ -376,8 +376,9 @@ async def test_inclusive_paging_reopens_a_used_up_side(federated):
     assert _ids(again) == ["local-2", "mate-1", "fwd-2"]
 
 
-async def test_inclusive_paging_keeps_repeated_copies(lapdog_agent, self_hosted_server):
+async def test_inclusive_paging_counts_retried_spans_once(lapdog_agent, self_hosted_server):
     now = time.time_ns()
+    await _post_to_laptop(lapdog_agent, _span("old", now - 4_000))
     for _ in range(3):
         await _post_to_laptop(lapdog_agent, _span("dup", now - 3_000))
     url = str(self_hosted_server.make_url("")).rstrip("/")
@@ -387,7 +388,7 @@ async def test_inclusive_paging_keeps_repeated_copies(lapdog_agent, self_hosted_
     first = await _list(lapdog_agent, limit=2)
     assert _ids(first) == ["new", "dup"]
     again = await _list(lapdog_agent, limit=3, paging={"from": first["result"]["paging"]["after"]})
-    assert _ids(again) == ["dup", "dup", "dup"]
+    assert _ids(again) == ["dup", "old"]
 
 
 def test_scalar_helpers_count_metric_values_rank_by_first_query_and_filter_attributes():
@@ -425,7 +426,7 @@ def test_scalar_helpers_count_metric_values_rank_by_first_query_and_filter_attri
     assert _groups_query("", "env", ["prod"]) == '(@env:"prod")'
 
 
-async def test_inclusive_paging_keeps_repeated_copies_when_memory_runs_out(lapdog_agent, self_hosted_server):
+async def test_inclusive_paging_counts_retries_once_when_memory_runs_out(lapdog_agent, self_hosted_server):
     now = time.time_ns()
     for _ in range(3):
         await _post_to_laptop(lapdog_agent, _span("dup", now - 3_000))
@@ -434,8 +435,8 @@ async def test_inclusive_paging_keeps_repeated_copies_when_memory_runs_out(lapdo
     await _post_to_laptop(lapdog_agent, _span("r1", now - 2_000), _span("r2", now - 1_000))
     await _server_has(self_hosted_server, 2)
     asc = {"time": {"order": "asc"}}
-    first = await _list(lapdog_agent, limit=3, sort=asc)
-    assert _ids(first) == ["dup", "dup", "dup"]
+    first = await _list(lapdog_agent, limit=1, sort=asc)
+    assert _ids(first) == ["dup"]
     again = await _list(lapdog_agent, limit=3, sort=asc, paging={"from": first["result"]["paging"]["after"]})
     assert _ids(again) == ["dup", "r1", "r2"]
 
