@@ -1,0 +1,7 @@
+---
+features:
+  - |
+    Lapdog now accepts OpenTelemetry application traces and converts supported AI
+    spans to LLM Observability spans for viewing and forwarding. Send OTLP traces
+    to the local receiver over HTTP or gRPC, or directly to a self-hosted server
+    over HTTP.
