@@ -40,6 +40,7 @@ from ddapm_test_agent.llmobs_trace import decode_llmobs_payload
 from .paths import FORWARDING_CONFIG_FILE
 from .utils import write_json_atomic
 
+
 log = logging.getLogger(__name__)
 
 _WINDOW_SECONDS = 3600
@@ -323,9 +324,8 @@ class Forwarding:
         if not server or session is None:
             return
         keys = payload_span_keys(body, content_type)
-        # Until a replacement succeeds, queries must retain the local version.
-        for key in keys:
-            self._forwarded.pop(key, None)
+        # Keep confirmed remote identities during replacements, including failures.
+        # Otherwise searches would include both the old remote and new local span.
         spans = len(keys)
         # ``body`` arrives decompressed; send it compressed with a matching header.
         headers = {"Content-Type": content_type, "Content-Encoding": "gzip"}

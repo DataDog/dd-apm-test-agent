@@ -114,6 +114,7 @@ def extend_app(app: web.Application) -> web.Application:
         return response
 
     app.middlewares.append(web.middleware(reset_otlp_session))
+    agent.otlp_http_middlewares.append(web.middleware(reset_otlp_session))
     claude_hooks_api.forwarding = forwarding
     app["lapdog_forwarding"] = forwarding
     app["info_extra"] = forwarding.info

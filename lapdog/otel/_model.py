@@ -126,6 +126,10 @@ def load_json(value: Any, warnings: Optional[Set[str]] = None, code: str = "para
     if not isinstance(value, str):
         return value
     try:
+        return json.loads(value)
+    except (ValueError, TypeError):
+        pass
+    try:
         # Recover adjacent JSON values emitted by older event producers.
         for before, after in (("}{", "},{"), ("][", "],["), ("]{", "],{"), ("}[", "},[")):
             value = value.replace(before, after)

@@ -13,6 +13,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTrace
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceResponse
 import pytest
 
+from ddapm_test_agent.agent import make_otlp_http_app
 from lapdog.otel import OTLPConverter
 from lapdog.self_host.app import INTAKE_KEY
 from lapdog.self_host.app import STATE_KEY
@@ -93,20 +94,59 @@ async def test_otlp_direct_intake_and_retry(self_hosted_server, encoding):
     assert stored[0]["meta"]["output"]["messages"] == [{"role": "assistant", "content": "answer"}]
 
 
-async def test_retry_after_receiver_restart_keeps_identity(
-    self_hosted_server, self_hosted_server_config, clickhouse_process, aiohttp_client
+@pytest.mark.parametrize("loss", ["restart", "eviction"])
+async def test_child_retry_keeps_parent_after_converter_state_loss(
+    self_hosted_server,
+    self_hosted_server_config,
+    clickhouse_process,
+    aiohttp_client,
+    loss,
 ):
-    payload = batch(current_span())
-    assert (await post(self_hosted_server, payload)).status == 200
-    original = (await query(self_hosted_server))[0]
-    await self_hosted_server.close()
-    client = ClickHouseClient(clickhouse_process.url, password=clickhouse_process.password)
-    restarted = await aiohttp_client(make_server_app(self_hosted_server_config, client, enforce_interval=0))
-    assert (await post(restarted, payload)).status == 200
-    stored = await query(restarted)
-    assert len(stored) == 1
-    assert stored[0]["trace_id"] == original["trace_id"]
-    assert stored[0]["span_id"] == original["span_id"]
+    client = self_hosted_server
+    intake = client.app[INTAKE_KEY]
+    if loss == "eviction":
+        intake.otlp_converter.max_traces = 1
+    parent = current_span(1, attributes={"gen_ai.operation.name": "invoke_agent"})
+    child = current_span(2, parent=1)
+    sibling = current_span(3, parent=1)
+    assert (await post(client, batch(parent, child, sibling))).status == 200
+    before = {item["span_id"]: item for item in await query(client)}
+    assert before["2"]["parent_id"] == "1"
+    replacement_client = None
+    try:
+        if loss == "restart":
+            await client.close()
+            database = ClickHouseClient(clickhouse_process.url, password=clickhouse_process.password)
+            replacement_client = await aiohttp_client(
+                make_server_app(
+                    self_hosted_server_config,
+                    database,
+                    enforce_interval=0,
+                )
+            )
+            client = replacement_client
+            assert len(await query(client)) == 3
+        else:
+            other = current_span(4)
+            other["trace_id"] = span(trace="ffffffffffffffffffffffffffffffff")["trace_id"]
+            assert (await post(client, batch(other))).status == 200
+            assert client.app[INTAKE_KEY].otlp_converter.retained_trace_count == 1
+        assert (await post(client, batch(child, sibling))).status == 200
+        after = {item["span_id"]: item for item in await query(client)}
+        assert "1" in after
+        assert after["2"]["trace_id"] == before["2"]["trace_id"]
+        assert after["2"]["parent_id"] == "1"
+        assert after["3"]["parent_id"] == "1"
+        # A later revision can explicitly make the child a root.
+        child["parent_span_id"] = ""
+        sibling["parent_span_id"] = ""
+        assert (await post(client, batch(child, sibling))).status == 200
+        after = {item["span_id"]: item for item in await query(client)}
+        assert after["2"]["parent_id"] == "undefined"
+        assert after["3"]["parent_id"] == "undefined"
+    finally:
+        if replacement_client is not None:
+            await replacement_client.close()
 
 
 async def test_late_parent_replaces_full_span(self_hosted_server):
@@ -246,3 +286,35 @@ async def test_intake_distinguishes_sdk_ownership_from_submission(self_hosted_se
     assert stored[0]["span_id"] == "3"
     assert stored[0]["kind"] == "llm"
     assert stored[0]["meta"]["input"]["messages"] == [{"role": "user", "content": "hello"}]
+
+
+@pytest.mark.parametrize("receiver", ["local", "self-hosted"])
+async def test_estimated_cost_survives_llm_demotion(lapdog_agent, self_hosted_server, aiohttp_client, receiver):
+    intake = await aiohttp_client(make_otlp_http_app(lapdog_agent.app["agent"])) if receiver == "local" else self_hosted_server
+    queries = lapdog_agent if receiver == "local" else self_hosted_server
+    attrs = {
+        **CHAT,
+        "gen_ai.provider.name": "unpriced-review-provider",
+        "gen_ai.request.model": "unpriced-review-model",
+        "gen_ai.usage.input_tokens": 7,
+        "gen_ai.usage.output_tokens": 3,
+    }
+    parent = current_span(1, attributes={**attrs, "gen_ai.cost.estimated_total": 250_000_000})
+    assert (await post(intake, batch(parent))).status == 200
+    before = await query(queries)
+    assert before[0]["trace"]["estimated_total_cost"] == 250_000_000
+    child = current_span(2, parent=1, attributes=attrs)
+    assert (await post(intake, batch(child))).status == 200
+    after = {item["span_id"]: item for item in await query(queries)}
+    assert after["1"]["kind"] == "workflow" and after["2"]["kind"] == "llm"
+    assert after["2"]["trace"]["estimated_total_cost"] == 250_000_000
+
+
+async def test_missing_parent_is_not_taken_from_another_trace(self_hosted_server):
+    parent = current_span(1, attributes={"gen_ai.operation.name": "invoke_agent"})
+    assert (await post(self_hosted_server, batch(parent))).status == 200
+    child = current_span(2, parent=1)
+    child["trace_id"] = span(trace="ffffffffffffffffffffffffffffffff")["trace_id"]
+    assert (await post(self_hosted_server, batch(child))).status == 200
+    stored = {item["span_id"]: item for item in await query(self_hosted_server)}
+    assert stored["2"]["parent_id"] == "undefined"

@@ -33,6 +33,7 @@ from .model_pricing import COST_METRIC_KEYS
 from .model_pricing import estimate_span_cost
 from .span_store import estimate_size
 
+
 if TYPE_CHECKING:
     from ddapm_test_agent.agent import Agent
 
@@ -1565,7 +1566,7 @@ class InMemorySpanBackend:
 
     def get_llmobs_spans(self, token: Optional[str] = None) -> List[Dict[str, Any]]:
         """Read the latest application spans by identity, plus coding-agent spans."""
-        requests = self.agent._requests_by_session(token) if token else self.agent._requests
+        requests = reversed(self.agent._requests_by_session(token)) if token else self.agent._requests
         all_spans: List[Dict[str, Any]] = []
         positions: Dict[Tuple[Optional[str], str, str], int] = {}
 

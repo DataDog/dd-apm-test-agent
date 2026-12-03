@@ -4,8 +4,19 @@ import asyncio
 import json
 import time
 
+from aiohttp import ClientSession
+from aiohttp import web
 import msgpack
 import pytest
+
+from ddapm_test_agent.agent import make_otlp_http_app
+
+from .test_lapdog_otel_intake import drain
+from .test_lapdog_otel_intake import query
+from .test_lapdog_otel_intake import send
+from .test_lapdog_otel_mapping import CHAT
+from .test_self_host_otlp import current_span
+
 
 LIST = "/api/unstable/llm-obs-query-rewriter/list?type=llmobs"
 
@@ -475,3 +486,74 @@ def test_aggregate_lists_merge_in_the_requested_order():
     _merge_aggregate_values(merged, [{"by": {}, "metrics": {"rows": [["b", "50"]]}}], plan, True)
     (value,) = merged.values()
     assert _public_aggregate_value(value, plan)["metrics"]["rows"] == [["a"], ["b"]]
+
+
+async def test_failed_replacement_does_not_duplicate_federated_reads(
+    lapdog_agent,
+    self_hosted_server,
+    aiohttp_client,
+):
+    otlp = await aiohttp_client(make_otlp_http_app(lapdog_agent.app["agent"]))
+    state = {"fail_replacements": False, "posts": []}
+    async with ClientSession() as upstream:
+
+        async def proxy(request):
+            if request.method == "POST" and request.path == "/evp_proxy/v2/api/v2/llmobs":
+                if state["fail_replacements"]:
+                    state["posts"].append(503)
+                    return web.json_response({"error": "injected replacement failure"}, status=503)
+                state["posts"].append(200)
+            body = await request.read()
+            headers = {"Content-Type": request.content_type} if body else {}
+            async with upstream.request(
+                request.method,
+                str(self_hosted_server.make_url(request.path_qs)),
+                data=body,
+                headers=headers,
+            ) as response:
+                return web.Response(
+                    body=await response.read(), status=response.status, content_type=response.content_type
+                )
+
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", proxy)
+        fault_proxy = await aiohttp_client(app)
+        response = await lapdog_agent.post(
+            "/lapdog/forwarding",
+            json={
+                "self_hosted": str(fault_proxy.make_url("")).rstrip("/"),
+            },
+        )
+        assert response.status == 200, await response.text()
+        await send(otlp, current_span(attributes={**CHAT, "gen_ai.usage.input_tokens": 7}))
+        await drain(lapdog_agent)
+        assert len(await query(lapdog_agent)) == len(await query(self_hosted_server)) == 1
+        state["fail_replacements"] = True
+        await send(otlp, current_span(attributes={**CHAT, "gen_ai.usage.input_tokens": 11}))
+        await drain(lapdog_agent)
+        assert state["posts"] == [200, 503]
+        remote = await query(self_hosted_server)
+        assert remote[0]["metrics"]["input_tokens"] == 7
+        stored = await query(lapdog_agent)
+        response = await lapdog_agent.post(
+            "/api/v1/logs-analytics/aggregate?type=llmobs",
+            json={
+                "aggregate": {
+                    "search": {"query": ""},
+                    "compute": [
+                        {"total": {"aggregation": "count", "output": "count"}},
+                        {"total": {"aggregation": "sum", "metric": "@metrics.input_tokens", "output": "tokens"}},
+                    ],
+                },
+            },
+        )
+        assert response.status == 200, await response.text()
+        aggregate = (await response.json())["result"]["values"]
+        # Until the replacement succeeds, read the last confirmed remote version.
+        assert len(stored) == 1 and stored[0]["metrics"]["input_tokens"] == 7
+        assert aggregate[0]["metrics"] == {"count": 1, "tokens": 7}
+        state["fail_replacements"] = False
+        await send(otlp, current_span(attributes={**CHAT, "gen_ai.usage.input_tokens": 11}))
+        await drain(lapdog_agent)
+        stored = await query(lapdog_agent)
+        assert len(stored) == 1 and stored[0]["metrics"]["input_tokens"] == 11

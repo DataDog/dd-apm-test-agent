@@ -59,11 +59,14 @@ def llmobs_payload():
     }
 
 
-async def _submit_llmobs_payload(agent, payload, path="/evp_proxy/v2/api/v2/llmobs"):
+async def _submit_llmobs_payload(agent, payload, path="/evp_proxy/v2/api/v2/llmobs", token=None):
     data = gzip.compress(msgpack.packb(payload))
+    headers = {"Content-Type": "application/msgpack", "Content-Encoding": "gzip"}
+    if token:
+        headers["X-Datadog-Test-Session-Token"] = token
     return await agent.post(
         path,
-        headers={"Content-Type": "application/msgpack", "Content-Encoding": "gzip"},
+        headers=headers,
         data=data,
     )
 
@@ -555,20 +558,27 @@ async def test_application_retries_across_requests_count_once(agent, llmobs_payl
     assert span["trace"]["output_tokens"] == 10
 
 
-async def test_application_retry_replaces_full_span(agent, llmobs_payload):
+@pytest.mark.parametrize("token", [None, "retry-session"])
+async def test_application_retry_replaces_full_span(agent, llmobs_payload, token):
     llmobs_payload["spans"] = [llmobs_payload["spans"][1]]
-    assert (await _submit_llmobs_payload(agent, llmobs_payload)).status == 200
+    assert (await _submit_llmobs_payload(agent, llmobs_payload, token=token)).status == 200
     revised = llmobs_payload["spans"][0]
     revised["name"] = "revised"
     revised["metrics"] = {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10}
     revised["meta"].pop("output")
-    assert (await _submit_llmobs_payload(agent, llmobs_payload)).status == 200
+    assert (await _submit_llmobs_payload(agent, llmobs_payload, token=token)).status == 200
     events = (await _list_llmobs(agent))["result"]["events"]
     assert len(events) == 1
     stored = events[0]["event"]["custom"]
     assert stored["name"] == "revised"
     assert stored["metrics"]["input_tokens"] == 7
     assert stored["meta"]["output"] == {}
+    # The self-hosted conformance suite also runs this test; session reads are local-only.
+    if "llmobs_event_platform_api" in agent.app:
+        filtered = agent.app["llmobs_event_platform_api"].get_llmobs_spans(token)
+        assert len(filtered) == 1
+        assert filtered[0]["name"] == "revised"
+        assert filtered[0]["metrics"]["input_tokens"] == 7
 
 
 async def test_application_spans_with_different_identities_stay_distinct(agent, llmobs_payload):

@@ -49,6 +49,7 @@ from .sql import compile_query
 from .sql import group_key
 from .sql import resolve_field
 
+
 log = logging.getLogger(__name__)
 
 # Marks spans whose cost lapdog estimated, so an update with new token counts re-prices them.
@@ -93,6 +94,21 @@ class ClickHouseSpanBackend:
             _price_new_span(span)
         await self.client.insert(self.table, [span_to_row(span, next_version()) for span in spans])
         return len(spans)
+
+    async def restore_otlp_parents(self, spans: List[Dict[str, Any]], candidates: Dict[Tuple[str, str], str]) -> None:
+        """Keep parents confirmed in storage when the OTLP converter has lost their source spans."""
+        if not candidates:
+            return
+        keys = sorted({(trace_id, parent) for (trace_id, _), parent in candidates.items()})
+        identities = ", ".join(f"({quote(trace_id)}, {quote(span_id)})" for trace_id, span_id in keys)
+        rows = await self.client.query(
+            f"SELECT trace_id, span_id FROM {self.table} FINAL WHERE (trace_id, span_id) IN ({identities})"
+        )
+        known = {(row["trace_id"], row["span_id"]) for row in rows}
+        for span in spans:
+            parent = candidates.get((span["trace_id"], span["span_id"]))
+            if (span["trace_id"], parent) in known:
+                span["parent_id"] = parent
 
     async def update_spans(self, updates: List[Dict[str, Any]]) -> int:
         """Merge partial updates into stored spans (matched by span_id); unknown span_ids are dropped."""

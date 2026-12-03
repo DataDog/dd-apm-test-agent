@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import json
 import time
 from unittest.mock import Mock
 
@@ -231,3 +232,63 @@ async def test_forwarded_replacements_wait_for_earlier_exports(otlp, lapdog_agen
     remote = await query(self_hosted_server)
     assert len(remote) == 1
     assert remote[0]["meta"]["input"]["messages"] == [{"role": "user", "content": "new"}]
+
+
+@pytest.mark.parametrize("encoding", ["json", "protobuf"])
+async def test_valid_json_content_survives_http_intake(otlp, lapdog_agent, encoding):
+    literal = "show }{ and ][ literally"
+    messages = [
+        {"role": "user", "content": literal},
+        {
+            "role": "assistant",
+            "parts": [
+                {"type": "tool_call", "name": "echo", "id": "call-1", "arguments": json.dumps({"pattern": literal})},
+            ],
+        },
+    ]
+    payload = batch(
+        span(
+            attributes={
+                **CHAT,
+                "openinference.span.kind": "LLM",
+                "gen_ai.input.messages": json.dumps(messages),
+                "llm.invocation_parameters": json.dumps({"pattern": literal}),
+            }
+        )
+    )
+    if encoding == "json":
+        response = await otlp.post("/v1/traces", json=payload)
+    else:
+        message = ParseDict(payload, ExportTraceServiceRequest())
+        response = await otlp.post(
+            "/v1/traces", data=message.SerializeToString(), headers={"Content-Type": "application/x-protobuf"}
+        )
+    assert response.status == 200
+    stored = await query(lapdog_agent)
+    assert len(stored) == 1
+    meta = stored[0]["meta"]
+    observed = {
+        "message": meta["input"]["messages"][0]["content"],
+        "tool_arguments": meta["input"]["messages"][1]["tool_calls"][0]["arguments"],
+        "metadata": meta["metadata"]["pattern"],
+    }
+    assert observed == {"message": literal, "tool_arguments": {"pattern": literal}, "metadata": literal}
+
+
+@pytest.mark.parametrize("clear_port", ["main", "otlp"])
+@pytest.mark.parametrize("token", [None, "review-session"])
+async def test_reexport_after_http_session_clear(otlp, lapdog_agent, clear_port, token):
+    headers = {"X-Datadog-Test-Session-Token": token} if token else {}
+    payload = batch(span())
+    response = await otlp.post("/v1/traces", json=payload, headers=headers)
+    assert response.status == 200
+    assert len(await query(lapdog_agent)) == 1
+    receiver = lapdog_agent if clear_port == "main" else otlp
+    response = await receiver.get("/test/session/clear", headers=headers)
+    assert response.status == 200
+    assert await query(lapdog_agent) == []
+    # Repeat the exact export, including timestamps.
+    response = await otlp.post("/v1/traces", json=payload, headers=headers)
+    assert response.status == 200
+    stored = await query(lapdog_agent)
+    assert len(stored) == 1

@@ -438,7 +438,20 @@ def test_parent_search_skips_non_llm_spans():
     assert {item["span_id"]: item["parent_id"] for item in result.spans} == {"1": "undefined", "3": "1"}
 
 
-def test_equivalent_nested_llm_usage_is_demoted_and_usd_cost_transferred():
+@pytest.mark.parametrize(
+    "attribute,metric,amount",
+    [
+        ("gen_ai.usage.cost", "total_cost", 0.25),
+        ("gen_ai.cost.estimated_total", "estimated_total_cost", 250_000_000),
+        ("gen_ai.cost.estimated_input", "estimated_input_cost", 125_000_000),
+        ("gen_ai.cost.estimated_output", "estimated_output_cost", 125_000_000),
+        ("gen_ai.cost.estimated_cache_read_input", "estimated_cache_read_input_cost", 100),
+        ("gen_ai.cost.estimated_cache_write_input", "estimated_cache_write_input_cost", 200),
+        ("gen_ai.cost.estimated_non_cached_input", "estimated_non_cached_input_cost", 300),
+        ("gen_ai.cost.estimated_reasoning_output", "estimated_reasoning_output_cost", 400),
+    ],
+)
+def test_equivalent_nested_llm_usage_is_demoted_and_cost_transferred(attribute, metric, amount):
     parent = span(
         1,
         attributes={
@@ -446,15 +459,15 @@ def test_equivalent_nested_llm_usage_is_demoted_and_usd_cost_transferred():
             "gen_ai.usage.prompt_tokens": 7,
             "gen_ai.usage.completion_tokens": 3,
             "gen_ai.usage.total_tokens": 10,
-            "gen_ai.usage.cost": 0.25,
+            attribute: amount,
         },
     )
     child = span(2, parent=1, attributes={**CHAT, "gen_ai.usage.input_tokens": 7, "gen_ai.usage.output_tokens": 3})
     mapped = {item["span_id"]: item for item in OTLPConverter().convert(batch(parent, child)).spans}
     assert mapped["1"]["meta"]["span"]["kind"] == "workflow"
     assert mapped["2"]["meta"]["span"]["kind"] == "llm"
-    assert "total_cost" not in mapped["1"]["metrics"]
-    assert mapped["2"]["metrics"]["total_cost"] == 0.25
+    assert metric not in mapped["1"]["metrics"]
+    assert mapped["2"]["metrics"][metric] == amount
 
 
 def test_distinct_nested_usage_is_not_demoted():

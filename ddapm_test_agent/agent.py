@@ -461,6 +461,7 @@ class Agent:
         # Called once during ingestion, with normalized traces and their stored request/session context.
         # Extensions may convert the payload here; session queries never call this hook again.
         self.otlp_trace_listener: Optional[Callable[[Request, OTLPTracePayload], None]] = None
+        self.otlp_http_middlewares: List[Any] = []
 
     async def traces(self) -> TraceMap:
         """Return the traces stored by the agent in the order in which they
@@ -2143,6 +2144,7 @@ def make_otlp_http_app(agent: Agent) -> web.Application:
         middlewares=[
             otlp_store_request_middleware,  # type: ignore
             session_token_middleware,  # type: ignore
+            *agent.otlp_http_middlewares,
         ],
     )
 

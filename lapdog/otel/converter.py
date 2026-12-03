@@ -20,6 +20,7 @@ import uuid
 
 from lapdog.span_store import estimate_size
 
+from ._mapping import COST_KEYS
 from ._mapping import SESSION_KEYS
 from ._mapping import USD_COST_KEYS
 from ._mapping import comparable_usage
@@ -53,12 +54,15 @@ class ConversionResult:
     spans: List[Json] = field(default_factory=list)
     updates: List[Json] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    # Candidate parents absent from the converter cache; storage may still have them.
+    unresolved_parents: Dict[Tuple[str, str], str] = field(default_factory=dict)
 
 
 @dataclass
 class _Trace:
     sources: Dict[str, SourceSpan] = field(default_factory=dict)
     emitted: Dict[str, Json] = field(default_factory=dict)
+    stored_parents: Set[str] = field(default_factory=set)
     trace_id: str = ""
     last_seen: float = 0
     size: int = 0
@@ -78,13 +82,14 @@ def _cyclic(sources: Dict[str, SourceSpan]) -> bool:
     return False
 
 
-def _parents(sources: Dict[str, SourceSpan], kept: Set[str]) -> Dict[str, str]:
+def _parents(sources: Dict[str, SourceSpan], kept: Set[str], stored: Set[str]) -> Dict[str, str]:
     parents = {}
     for key in kept:
         parent = sources[key].parent_id
         while parent and parent not in kept:
             if parent not in sources:
-                parent = ""
+                if parent not in stored:
+                    parent = ""
                 break
             if str(sources[parent].attrs.get("_dd.llmobs.submitted", "")) == "1":
                 break
@@ -183,7 +188,7 @@ def _transfer_costs(output: Dict[str, Json], duplicates: Dict[str, str]) -> None
         if target not in path and target in output:
             sources.append((len(path), int(key), key, target))
     for _, _, key, target in sorted(sources):
-        for metric in set(USD_COST_KEYS.values()):
+        for metric in set(USD_COST_KEYS.values()) | set(COST_KEYS.values()):
             if metric in output[key]["metrics"]:
                 output[target]["metrics"].setdefault(metric, output[key]["metrics"].pop(metric))
 
@@ -229,7 +234,7 @@ def _convert_trace(state: _Trace, partial: bool, warnings: Set[str]) -> Dict[str
         ]
         state.trace_id = sdk_ids[0] if sdk_ids else uuid.uuid5(_NAMESPACE, sources[ordered[0]].trace_id).hex
     ml_app = sources[ordered[0]].service
-    parents = _parents(sources, kept)
+    parents = _parents(sources, kept, state.stored_parents)
     kinds, duplicates = _kind_decisions(sources, kept, parents, partial)
     sdk_parent = next(
         (
@@ -325,6 +330,23 @@ class OTLPConverter:
     def _discard(self, key: _TraceKey) -> None:
         self.estimated_bytes -= self._traces.pop(key).size
 
+    def remember_stored_parents(self, spans: List[Json]) -> None:
+        """Retain parent links confirmed by storage for later revisions and retries."""
+        for span in spans:
+            state = self._traces.get((None, span["apm_trace_id"]))
+            parent = span["parent_id"]
+            if state is None or parent == "undefined" or parent in state.sources:
+                continue
+            state.emitted[span["span_id"]]["parent_id"] = parent
+            if parent not in state.stored_parents:
+                state.stored_parents.add(parent)
+                size = estimate_size(parent)
+                state.size += size
+                self.estimated_bytes += size
+        while self._traces and self.max_bytes is not None and self.estimated_bytes > self.max_bytes:
+            self._discard(next(iter(self._traces)))
+            self.evicted_traces += 1
+
     def expire(self) -> None:
         now = self.clock()
         while self._traces:
@@ -366,12 +388,21 @@ class OTLPConverter:
                     result.spans.append(copy.deepcopy(span))
                 elif previous != span:
                     result.updates.append(copy.deepcopy(span))
+                else:
+                    continue
+                if span["parent_id"] == "undefined":
+                    parent = state.sources[span_id].parent_id
+                    while parent in state.sources:
+                        parent = state.sources[parent].parent_id
+                    if parent:
+                        result.unresolved_parents[(span["trace_id"], span_id)] = parent
             state.emitted = mapped
             self.estimated_bytes -= state.size
             state.size = sum(
                 estimate_size(source.raw) + estimate_size(source.attrs) for source in state.sources.values()
             )
             state.size += sum(estimate_size(span) for span in mapped.values())
+            state.size += sum(estimate_size(parent) for parent in state.stored_parents)
             self.estimated_bytes += state.size
         while (
             len(self._traces) > self.max_traces or self.max_bytes is not None and self.estimated_bytes > self.max_bytes
