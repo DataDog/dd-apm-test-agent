@@ -289,7 +289,8 @@ async def test_intake_distinguishes_sdk_ownership_from_submission(self_hosted_se
 
 
 @pytest.mark.parametrize("receiver", ["local", "self-hosted"])
-async def test_estimated_cost_survives_llm_demotion(lapdog_agent, self_hosted_server, aiohttp_client, receiver):
+@pytest.mark.parametrize("child_cost", [None, 250_000_000])
+async def test_nested_llm_costs_stay_on_their_spans(lapdog_agent, self_hosted_server, aiohttp_client, receiver, child_cost):
     intake = await aiohttp_client(make_otlp_http_app(lapdog_agent.app["agent"])) if receiver == "local" else self_hosted_server
     queries = lapdog_agent if receiver == "local" else self_hosted_server
     attrs = {
@@ -303,11 +304,14 @@ async def test_estimated_cost_survives_llm_demotion(lapdog_agent, self_hosted_se
     assert (await post(intake, batch(parent))).status == 200
     before = await query(queries)
     assert before[0]["trace"]["estimated_total_cost"] == 250_000_000
-    child = current_span(2, parent=1, attributes=attrs)
+    child_attrs = attrs if child_cost is None else {**attrs, "gen_ai.cost.estimated_total": child_cost}
+    child = current_span(2, parent=1, attributes=child_attrs)
     assert (await post(intake, batch(child))).status == 200
     after = {item["span_id"]: item for item in await query(queries)}
-    assert after["1"]["kind"] == "workflow" and after["2"]["kind"] == "llm"
-    assert after["2"]["trace"]["estimated_total_cost"] == 250_000_000
+    assert after["1"]["kind"] == after["2"]["kind"] == "llm"
+    assert after["1"]["metrics"]["estimated_total_cost"] == 250_000_000
+    assert after["2"]["metrics"]["estimated_total_cost"] == (child_cost or 0)
+    assert after["2"]["trace"]["estimated_total_cost"] == 250_000_000 + (child_cost or 0)
 
 
 async def test_missing_parent_is_not_taken_from_another_trace(self_hosted_server):

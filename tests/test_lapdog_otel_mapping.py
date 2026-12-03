@@ -451,7 +451,7 @@ def test_parent_search_skips_non_llm_spans():
         ("gen_ai.cost.estimated_reasoning_output", "estimated_reasoning_output_cost", 400),
     ],
 )
-def test_equivalent_nested_llm_usage_is_demoted_and_cost_transferred(attribute, metric, amount):
+def test_nested_llm_spans_preserve_declared_kind_and_cost(attribute, metric, amount):
     parent = span(
         1,
         attributes={
@@ -464,20 +464,24 @@ def test_equivalent_nested_llm_usage_is_demoted_and_cost_transferred(attribute, 
     )
     child = span(2, parent=1, attributes={**CHAT, "gen_ai.usage.input_tokens": 7, "gen_ai.usage.output_tokens": 3})
     mapped = {item["span_id"]: item for item in OTLPConverter().convert(batch(parent, child)).spans}
-    assert mapped["1"]["meta"]["span"]["kind"] == "workflow"
+    assert mapped["1"]["meta"]["span"]["kind"] == "llm"
     assert mapped["2"]["meta"]["span"]["kind"] == "llm"
-    assert metric not in mapped["1"]["metrics"]
-    assert mapped["2"]["metrics"][metric] == amount
+    assert mapped["1"]["metrics"][metric] == amount
+    assert metric not in mapped["2"]["metrics"]
 
 
-def test_distinct_nested_usage_is_not_demoted():
+@pytest.mark.parametrize("explicit_kind", [False, True])
+@pytest.mark.parametrize("child_tokens", [2, 3])
+def test_nested_spans_preserve_each_llm_usage(explicit_kind, child_tokens):
+    attributes = CHAT if explicit_kind else {"gen_ai.request.model": "model"}
     mapped = OTLPConverter().convert(
         batch(
-            span(1, attributes={**CHAT, "gen_ai.usage.output_tokens": 2}),
-            span(2, parent=1, attributes={**CHAT, "gen_ai.usage.output_tokens": 3}),
+            span(1, attributes={**attributes, "gen_ai.usage.output_tokens": 2}),
+            span(2, parent=1, attributes={**attributes, "gen_ai.usage.output_tokens": child_tokens}),
         )
     )
     assert [item["meta"]["span"]["kind"] for item in mapped.spans] == ["llm", "llm"]
+    assert [item["metrics"]["output_tokens"] for item in mapped.spans] == [2, child_tokens]
 
 
 def test_standard_model_attributes_do_not_duplicate_an_explicit_llm_child():
@@ -581,7 +585,8 @@ def test_invalid_custom_attribute_types_do_not_drop_valid_spans():
     assert converted["meta"]["span"]["kind"] == "llm"
 
 
-def test_distinct_response_usage_is_not_deduplicated():
+@pytest.mark.parametrize("extra_usage", [{}, {"gen_ai.usage.total_tokens": 10}])
+def test_separate_spans_with_same_response_id_keep_their_usage(extra_usage):
     common = {
         "gen_ai.request.model": "model",
         "gen_ai.response.id": "response",
@@ -589,6 +594,6 @@ def test_distinct_response_usage_is_not_deduplicated():
         "gen_ai.usage.output_tokens": 3,
     }
     result = OTLPConverter().convert(
-        batch(span(1, attributes=common), span(2, attributes={**common, "gen_ai.usage.total_tokens": 10}))
+        batch(span(1, attributes=common), span(2, attributes={**common, **extra_usage}))
     )
     assert [item["meta"]["span"]["kind"] for item in result.spans] == ["llm", "llm"]

@@ -171,21 +171,6 @@ def token_usage(span: SourceSpan, warnings: Set[str]) -> Json:
     return result
 
 
-def comparable_usage(usage: Json, remove_redundant_total: bool = True) -> Json:
-    result = dict(usage)
-    for alias, canonical in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")):
-        if alias in result and (canonical not in result or result[canonical] == result[alias]):
-            result[canonical] = result.pop(alias)
-    if (
-        remove_redundant_total
-        and "input_tokens" in result
-        and "output_tokens" in result
-        and result.get("total_tokens") == result["input_tokens"] + result["output_tokens"]
-    ):
-        result.pop("total_tokens", None)
-    return result
-
-
 def cost_metrics(span: SourceSpan, warnings: Set[str]) -> Json:
     result: Json = {}
     for source, target in COST_KEYS.items():

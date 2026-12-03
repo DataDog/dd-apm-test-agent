@@ -20,16 +20,12 @@ import uuid
 
 from lapdog.span_store import estimate_size
 
-from ._mapping import COST_KEYS
 from ._mapping import SESSION_KEYS
-from ._mapping import USD_COST_KEYS
-from ._mapping import comparable_usage
 from ._mapping import inferred_kind
 from ._mapping import map_span
 from ._mapping import relevant
 from ._mapping import sdk_owned
 from ._mapping import span_kind
-from ._mapping import token_usage
 from ._model import Json
 from ._model import SourceSpan
 from ._model import attributes
@@ -98,99 +94,20 @@ def _parents(sources: Dict[str, SourceSpan], kept: Set[str], stored: Set[str]) -
     return parents
 
 
-def _kind_decisions(
-    sources: Dict[str, SourceSpan], kept: Set[str], parents: Dict[str, str], partial: bool
-) -> Tuple[Dict[str, str], Dict[str, str]]:
+def _kind_decisions(sources: Dict[str, SourceSpan], kept: Set[str], partial: bool) -> Dict[str, str]:
     kinds = {key: span_kind(sources[key], set()) for key in kept}
-    matches = {
-        key: inferred_kind(sources[key])
-        for key in kept
-        if kinds[key] == "workflow" and not sources[key].first("openinference.span.kind", "langfuse.observation.type")
-    }
-    matches = {key: value for key, value in matches.items() if value}
     has_sdk = any(
         sdk_owned(span)
         or str(span.attrs.get("_dd.llmobs.submitted", "")) == "1"
         or span.first("llmobs_trace_id")
         for span in sources.values()
     )
-    inferred = {}
-    if not has_sdk and "llm" not in kinds.values():
-        usage_below: Set[str] = set()
+    if not partial and not has_sdk and "llm" not in kinds.values():
         for key in kept:
-            if token_usage(sources[key], set()):
-                parent = parents[key]
-                while parent in kept and parent not in usage_below:
-                    usage_below.add(parent)
-                    parent = parents[parent]
-        owners: Dict[str, str] = {}
-        for key in sorted(matches, key=int):
-            if key not in usage_below:
-                response = sources[key].attrs.get("gen_ai.response.id")
-                if response:
-                    call = text(
-                        [
-                            response,
-                            sources[key].first("gen_ai.request.model", "gen_ai.response.model"),
-                            comparable_usage(token_usage(sources[key], set()), remove_redundant_total=False),
-                        ]
-                    )
-                    owners.setdefault(call, key)
-        for key in matches:
-            if partial or key in usage_below:
-                continue
-            response = sources[key].attrs.get("gen_ai.response.id")
-            call = text(
-                [
-                    response,
-                    sources[key].first("gen_ai.request.model", "gen_ai.response.model"),
-                    comparable_usage(token_usage(sources[key], set()), remove_redundant_total=False),
-                ]
-            )
-            if response and owners.get(call) != key:
-                continue
-            inferred[key] = "llm"
-        kinds.update(inferred)
-    usage = {key: comparable_usage(token_usage(sources[key], set())) for key in kept if kinds[key] == "llm"}
-    children: Dict[str, List[str]] = {}
-    for key in usage:
-        if parents[key] in usage:
-            children.setdefault(parents[key], []).append(key)
-    duplicates = {}
-    for key, own_usage in usage.items():
-        for child in sorted(children.get(key, []), key=int):
-            if own_usage == usage[child] and own_usage or not own_usage and usage[child]:
-                duplicates[key] = child
-                break
-        if not own_usage and key not in duplicates and usage.get(parents[key]):
-            duplicates[key] = parents[key]
-    for key, kind in inferred.items():
-        parent = parents[key]
-        if inferred.get(parent) == kind and comparable_usage(token_usage(sources[key], set())) == comparable_usage(
-            token_usage(sources[parent], set())
-        ):
-            previous = duplicates.get(parent)
-            if previous is None or int(key) < int(previous):
-                duplicates[parent] = key
-    for key in duplicates:
-        kinds[key] = "workflow"
-    return kinds, duplicates
-
-
-def _transfer_costs(output: Dict[str, Json], duplicates: Dict[str, str]) -> None:
-    sources = []
-    for key in duplicates:
-        path: Set[str] = set()
-        target = key
-        while target in duplicates and target not in path:
-            path.add(target)
-            target = duplicates[target]
-        if target not in path and target in output:
-            sources.append((len(path), int(key), key, target))
-    for _, _, key, target in sorted(sources):
-        for metric in set(USD_COST_KEYS.values()) | set(COST_KEYS.values()):
-            if metric in output[key]["metrics"]:
-                output[target]["metrics"].setdefault(metric, output[key]["metrics"].pop(metric))
+            if kinds[key] == "workflow" and not sources[key].first("openinference.span.kind", "langfuse.observation.type"):
+                if inferred_kind(sources[key]):
+                    kinds[key] = "llm"
+    return kinds
 
 
 def _links(source: SourceSpan, kept: Set[str], llmobs_trace_id: str) -> List[Json]:
@@ -235,7 +152,7 @@ def _convert_trace(state: _Trace, partial: bool, warnings: Set[str]) -> Dict[str
         state.trace_id = sdk_ids[0] if sdk_ids else uuid.uuid5(_NAMESPACE, sources[ordered[0]].trace_id).hex
     ml_app = sources[ordered[0]].service
     parents = _parents(sources, kept, state.stored_parents)
-    kinds, duplicates = _kind_decisions(sources, kept, parents, partial)
+    kinds = _kind_decisions(sources, kept, partial)
     sdk_parent = next(
         (
             text(span.attrs.get("llmobs_parent_id", ""))
@@ -252,7 +169,6 @@ def _convert_trace(state: _Trace, partial: bool, warnings: Set[str]) -> Dict[str
         if links:
             item["span_links"] = links
         output[key] = item
-    _transfer_costs(output, duplicates)
     if not sdk_parent:
         for key in ordered:
             session = sources[key].first(*SESSION_KEYS)
