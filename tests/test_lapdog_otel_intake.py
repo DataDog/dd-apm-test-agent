@@ -52,8 +52,17 @@ async def drain(lapdog_agent):
 
 
 @pytest.mark.parametrize("transport", ["json", "protobuf", "grpc"])
-async def test_otlp_appears_in_existing_queries(otlp, lapdog_agent, transport, available_port):
-    payload = batch(span(attributes={**CHAT, "gen_ai.usage.prompt_tokens": 7, "gen_ai.usage.completion_tokens": 3}))
+@pytest.mark.parametrize("aliases", [False, True])
+@pytest.mark.parametrize("explicit_total", [None, 0, 99])
+async def test_otlp_appears_in_existing_queries(otlp, lapdog_agent, transport, available_port, aliases, explicit_total):
+    usage = (
+        {"gen_ai.usage.prompt_tokens": 7, "gen_ai.usage.completion_tokens": 3}
+        if aliases
+        else {"gen_ai.usage.input_tokens": 7, "gen_ai.usage.output_tokens": 3}
+    )
+    if explicit_total is not None:
+        usage["gen_ai.usage.total_tokens"] = explicit_total
+    payload = batch(span(attributes={**CHAT, **usage}))
     message = ParseDict(payload, ExportTraceServiceRequest())
     if transport == "grpc":
         port = int(available_port)
@@ -79,6 +88,8 @@ async def test_otlp_appears_in_existing_queries(otlp, lapdog_agent, transport, a
     assert len(stored) == 1
     assert stored[0]["metrics"]["input_tokens"] == 7
     assert stored[0]["metrics"]["output_tokens"] == 3
+    assert stored[0]["metrics"]["total_tokens"] == (10 if explicit_total is None else explicit_total)
+    assert stored[0]["trace"]["total_tokens"] == (10 if explicit_total is None else explicit_total)
     assert stored[0]["service"] == "app"
     intake = lapdog_agent.app["lapdog_otlp_intake"]
     retained = intake.converter.estimated_bytes
@@ -132,6 +143,68 @@ async def test_converted_spans_follow_request_eviction(otlp, lapdog_agent):
     await send(otlp, span(1, trace="ffffffffffffffffffffffffffffffff"))
     assert len(agent._requests) == len(memory._converted_requests) == 1
     assert len(await query(lapdog_agent)) == 1
+
+
+@pytest.mark.parametrize("token", [None, "retry-session"])
+async def test_identical_export_after_request_eviction(otlp, lapdog_agent, self_hosted_server, token):
+    forwarding = lapdog_agent.app["lapdog_forwarding"]
+    forwarding.configure_self_hosted(str(self_hosted_server.make_url("")).rstrip("/"), False)
+    source = span()
+    source["start_time_unix_nano"] = str(time.time_ns())
+    source["end_time_unix_nano"] = str(int(source["start_time_unix_nano"]) + 1000)
+    await send(otlp, source, token=token)
+    await drain(lapdog_agent)
+    sent = forwarding.self_hosted_stats.to_json()["spans_last_hour"]
+    agent = lapdog_agent.app["agent"]
+    memory = lapdog_agent.app["llmobs_event_platform_api"]
+    agent.max_request_bytes = 1
+    await send(otlp, source, token=token)
+    await drain(lapdog_agent)
+    assert agent.evicted_requests > 0
+    assert len(memory.get_llmobs_spans(token)) == 1
+    assert len(await query(self_hosted_server)) == 1
+    assert len(await query(lapdog_agent)) == 1
+    assert forwarding.self_hosted_stats.to_json()["spans_last_hour"] == sent
+
+
+@pytest.mark.parametrize("loss", ["expiry", "eviction"])
+@pytest.mark.parametrize("bridge", [False, True])
+@pytest.mark.parametrize("token", [None, "parent-session"])
+async def test_local_parent_recovery_after_converter_state_loss(
+    otlp, lapdog_agent, self_hosted_server, loss, bridge, token
+):
+    converter = lapdog_agent.app["lapdog_otlp_intake"].converter
+    converter.max_traces = 1
+    forwarding = lapdog_agent.app["lapdog_forwarding"]
+    forwarding.configure_self_hosted(str(self_hosted_server.make_url("")).rstrip("/"), False)
+    parent = span(1, attributes={"gen_ai.operation.name": "invoke_agent"})
+    child = span(2, parent=5 if bridge else 1)
+    sources = [parent, child]
+    if bridge:
+        sources.append(span(5, parent=1, attributes={"http.request.method": "POST"}))
+    for source in sources:
+        source["start_time_unix_nano"] = str(time.time_ns())
+        source["end_time_unix_nano"] = str(int(source["start_time_unix_nano"]) + 1000)
+    await send(otlp, *sources, token=token)
+    await drain(lapdog_agent)
+    memory = lapdog_agent.app["llmobs_event_platform_api"]
+    assert next(s for s in memory.get_llmobs_spans(token) if s["span_id"] == "2")["parent_id"] == "1"
+    if loss == "expiry":
+        converter.clock = lambda: time.monotonic() + 1000
+    else:
+        await send(otlp, span(4, trace="ffffffffffffffffffffffffffffffff"), token=token)
+    await send(otlp, child, token=token)
+    await drain(lapdog_agent)
+    assert next(s for s in memory.get_llmobs_spans(token) if s["span_id"] == "2")["parent_id"] == "1"
+    assert next(s for s in await query(self_hosted_server) if s["span_id"] == "2")["parent_id"] == "1"
+    if bridge:
+        changed_bridge = span(5, parent=6, attributes={"http.request.method": "POST"})
+        await send(otlp, changed_bridge, child, token=token)
+    else:
+        child["parent_span_id"] = ""
+        await send(otlp, child, token=token)
+    await drain(lapdog_agent)
+    assert next(s for s in memory.get_llmobs_spans(token) if s["span_id"] == "2")["parent_id"] == "undefined"
 
 
 async def test_cost_aliases_overrides_and_repricing(otlp, lapdog_agent, monkeypatch):

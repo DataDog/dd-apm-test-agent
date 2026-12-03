@@ -21,6 +21,7 @@ from typing import Dict
 from typing import List
 from typing import Optional
 from typing import Sequence
+from typing import Set
 from typing import Tuple
 
 from ..llmobs_event_platform import AggregateRequest
@@ -39,6 +40,7 @@ from ..llmobs_event_platform import _scalar_response_columns
 from ..llmobs_event_platform import children_ids_by_trace
 from ..llmobs_event_platform import merge_priced_span_update
 from ..model_pricing import estimate_span_cost
+from ..otel.converter import restore_parents
 from .clickhouse import ClickHouseClient
 from .clickhouse import quote
 from .clickhouse import quote_identifier
@@ -99,16 +101,24 @@ class ClickHouseSpanBackend:
         """Keep parents confirmed in storage when the OTLP converter has lost their source spans."""
         if not candidates:
             return
-        keys = sorted({(trace_id, parent) for (trace_id, _), parent in candidates.items()})
+        keys = set(candidates) | {(trace_id, parent) for (trace_id, _), parent in candidates.items()}
+        stored = await self._otlp_parent_context(keys)
+        parents = {
+            (span["trace_id"], span["parent_id"])
+            for span in stored.values()
+            if span.get("parent_id") not in (None, "", "undefined")
+        }
+        if parents - stored.keys():
+            stored.update(await self._otlp_parent_context(parents - stored.keys()))
+        restore_parents(spans, candidates, lambda trace_id, span_id: stored.get((trace_id, span_id)))
+
+    async def _otlp_parent_context(self, keys: Set[Tuple[str, str]]) -> Dict[Tuple[str, str], Dict[str, Any]]:
         identities = ", ".join(f"({quote(trace_id)}, {quote(span_id)})" for trace_id, span_id in keys)
         rows = await self.client.query(
-            f"SELECT trace_id, span_id FROM {self.table} FINAL WHERE (trace_id, span_id) IN ({identities})"
+            f"SELECT span_json FROM {self.table} FINAL WHERE (trace_id, span_id) IN ({identities})"
         )
-        known = {(row["trace_id"], row["span_id"]) for row in rows}
-        for span in spans:
-            parent = candidates.get((span["trace_id"], span["span_id"]))
-            if (span["trace_id"], parent) in known:
-                span["parent_id"] = parent
+        spans = [json.loads(row["span_json"]) for row in rows]
+        return {(span["trace_id"], span["span_id"]): span for span in spans}
 
     async def update_spans(self, updates: List[Dict[str, Any]]) -> int:
         """Merge partial updates into stored spans (matched by span_id); unknown span_ids are dropped."""

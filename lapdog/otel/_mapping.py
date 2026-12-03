@@ -147,7 +147,9 @@ def token_usage(span: SourceSpan, warnings: Set[str]) -> Json:
     result: Json = {}
     for source, target in TOKEN_KEYS.items():
         if source in span.attrs:
-            number = _number(span.attrs[source], warnings, "token_usage", zero=target == "non_cached_input_tokens")
+            number = _number(
+                span.attrs[source], warnings, "token_usage", zero=target in ("non_cached_input_tokens", "total_tokens")
+            )
             if number is not None:
                 result.setdefault(target, number)
     raw = span.attrs.get("langfuse.observation.usage_details")
@@ -165,7 +167,7 @@ def token_usage(span: SourceSpan, warnings: Set[str]) -> Json:
             for key, value in usage.items():
                 target = aliases.get(key, key)
                 if target in set(TOKEN_KEYS.values()) and target not in result:
-                    number = _number(value, warnings, "token_usage")
+                    number = _number(value, warnings, "token_usage", zero=target == "total_tokens")
                     if number is not None:
                         result[target] = number
     return result

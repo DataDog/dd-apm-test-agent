@@ -1624,6 +1624,16 @@ class InMemorySpanBackend:
             if key[0] == token:
                 del self._converted_requests[key]
 
+    def get_converted_span(self, token: Optional[str], trace_id: str, span_id: str) -> Optional[Dict[str, Any]]:
+        """Read one converted span from its retained request and session."""
+        owner = self._converted_requests.get((token, trace_id, span_id))
+        if owner is None:
+            return None
+        return next(
+            (span for span in owner[_DECODED_SPANS_KEY] if span["trace_id"] == trace_id and span["span_id"] == span_id),
+            None,
+        )
+
     def store_converted_spans(self, request: Request, spans: List[Dict[str, Any]]) -> None:
         """Apply full replacements to request-backed storage and its memory budget."""
         token = request.get("session_token")

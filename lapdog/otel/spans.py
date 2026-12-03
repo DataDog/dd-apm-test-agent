@@ -14,6 +14,8 @@ def prepare_span(span: Json) -> Json:
     for alias, canonical in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")):
         if alias in metrics:
             metrics.setdefault(canonical, metrics.pop(alias))
+    if "input_tokens" in metrics or "output_tokens" in metrics:
+        metrics.setdefault("total_tokens", metrics.get("input_tokens", 0) + metrics.get("output_tokens", 0))
     for key in list(metrics):
         if key.endswith("_cost") and not key.startswith("estimated_"):
             target = "estimated_" + key

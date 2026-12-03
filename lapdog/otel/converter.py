@@ -49,6 +49,8 @@ class ConversionResult:
 
     spans: List[Json] = field(default_factory=list)
     updates: List[Json] = field(default_factory=list)
+    # Refill local storage after eviction without forwarding the same export again.
+    replays: List[Json] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     # Candidate parents absent from the converter cache; storage may still have them.
     unresolved_parents: Dict[Tuple[str, str], str] = field(default_factory=dict)
@@ -58,7 +60,7 @@ class ConversionResult:
 class _Trace:
     sources: Dict[str, SourceSpan] = field(default_factory=dict)
     emitted: Dict[str, Json] = field(default_factory=dict)
-    stored_parents: Set[str] = field(default_factory=set)
+    stored_parents: Dict[str, List[str]] = field(default_factory=dict)
     trace_id: str = ""
     last_seen: float = 0
     size: int = 0
@@ -78,39 +80,72 @@ def _cyclic(sources: Dict[str, SourceSpan]) -> bool:
     return False
 
 
-def _parents(sources: Dict[str, SourceSpan], kept: Set[str], stored: Set[str]) -> Dict[str, str]:
+def _parents(
+    sources: Dict[str, SourceSpan], kept: Set[str], stored: Dict[str, List[str]]
+) -> Tuple[Dict[str, str], Dict[str, List[str]]]:
     parents = {}
+    paths = {}
     for key in kept:
         parent = sources[key].parent_id
+        path = []
         while parent and parent not in kept:
+            path.append(parent)
             if parent not in sources:
-                if parent not in stored:
+                if parent in stored:
+                    path.extend(stored[parent][1:])
+                    parent = stored[parent][-1]
+                else:
                     parent = ""
                 break
             if str(sources[parent].attrs.get("_dd.llmobs.submitted", "")) == "1":
                 break
             parent = sources[parent].parent_id
+        if parent and (not path or path[-1] != parent):
+            path.append(parent)
         parents[key] = parent
-    return parents
+        paths[key] = path
+    return parents, paths
+
+
+def restore_parents(
+    spans: List[Json], candidates: Dict[Tuple[str, str], str], lookup: Callable[[str, str], Optional[Json]]
+) -> None:
+    """Restore confirmed parents when the new source path matches the stored path."""
+    for span in spans:
+        trace_id, span_id = span["trace_id"], span["span_id"]
+        candidate = candidates.get((trace_id, span_id))
+        if not candidate:
+            continue
+        if lookup(trace_id, candidate) is not None:
+            span["parent_id"] = candidate
+            continue
+        previous = lookup(trace_id, span_id)
+        path = span.get("_lapdog_otlp_parent_path", [])
+        old_path = previous.get("_lapdog_otlp_parent_path", []) if previous else []
+        if previous and path and old_path[: len(path)] == path:
+            parent = previous.get("parent_id", "undefined")
+            if parent != "undefined" and lookup(trace_id, parent) is not None:
+                span["parent_id"] = parent
+                span["_lapdog_otlp_parent_path"] = list(old_path)
 
 
 def _kind_decisions(sources: Dict[str, SourceSpan], kept: Set[str], partial: bool) -> Dict[str, str]:
     kinds = {key: span_kind(sources[key], set()) for key in kept}
     has_sdk = any(
-        sdk_owned(span)
-        or str(span.attrs.get("_dd.llmobs.submitted", "")) == "1"
-        or span.first("llmobs_trace_id")
+        sdk_owned(span) or str(span.attrs.get("_dd.llmobs.submitted", "")) == "1" or span.first("llmobs_trace_id")
         for span in sources.values()
     )
     if not partial and not has_sdk and "llm" not in kinds.values():
         for key in kept:
-            if kinds[key] == "workflow" and not sources[key].first("openinference.span.kind", "langfuse.observation.type"):
+            if kinds[key] == "workflow" and not sources[key].first(
+                "openinference.span.kind", "langfuse.observation.type"
+            ):
                 if inferred_kind(sources[key]):
                     kinds[key] = "llm"
     return kinds
 
 
-def _links(source: SourceSpan, kept: Set[str], llmobs_trace_id: str) -> List[Json]:
+def _links(source: SourceSpan, targets: Dict[Tuple[str, str], str]) -> List[Json]:
     links = []
     for raw in source.raw.get("links", []):
         try:
@@ -118,11 +153,7 @@ def _links(source: SourceSpan, kept: Set[str], llmobs_trace_id: str) -> List[Jso
             span_id = identifier(raw.get("span_id", ""), 8)
         except (ValueError, TypeError):
             continue
-        target = (
-            llmobs_trace_id
-            if trace_id == source.trace_id and span_id in kept
-            else trace_id if int(trace_id, 16) >= 2**64 else str(int(trace_id, 16))
-        )
+        target = targets.get((trace_id, span_id), trace_id if int(trace_id, 16) >= 2**64 else str(int(trace_id, 16)))
         link: Json = {"trace_id": target, "span_id": span_id}
         values = attributes(raw.get("attributes", []))
         if values:
@@ -134,7 +165,21 @@ def _links(source: SourceSpan, kept: Set[str], llmobs_trace_id: str) -> List[Jso
     return links
 
 
-def _convert_trace(state: _Trace, partial: bool, warnings: Set[str]) -> Dict[str, Json]:
+def _trace_id(sources: Dict[str, SourceSpan]) -> str:
+    kept = [source for source in sources.values() if relevant(source) and not sdk_owned(source)]
+    if not kept:
+        return ""
+    sdk_ids = [
+        text(source.attrs["llmobs_trace_id"])
+        for source in sorted(sources.values(), key=lambda source: (source.start, int(source.span_id)))
+        if source.attrs.get("llmobs_trace_id")
+    ]
+    return sdk_ids[0] if sdk_ids else uuid.uuid5(_NAMESPACE, kept[0].trace_id).hex
+
+
+def _convert_trace(
+    state: _Trace, partial: bool, warnings: Set[str], targets: Dict[Tuple[str, str], str]
+) -> Dict[str, Json]:
     sources = state.sources
     if _cyclic(sources):
         warning(warnings, "cyclic_trace")
@@ -143,15 +188,8 @@ def _convert_trace(state: _Trace, partial: bool, warnings: Set[str]) -> Dict[str
     if not kept:
         return {}
     ordered = sorted(kept, key=lambda key: (sources[key].start, int(key)))
-    if not state.trace_id:
-        sdk_ids = [
-            text(span.attrs["llmobs_trace_id"])
-            for span in sorted(sources.values(), key=lambda span: (span.start, int(span.span_id)))
-            if span.attrs.get("llmobs_trace_id")
-        ]
-        state.trace_id = sdk_ids[0] if sdk_ids else uuid.uuid5(_NAMESPACE, sources[ordered[0]].trace_id).hex
     ml_app = sources[ordered[0]].service
-    parents = _parents(sources, kept, state.stored_parents)
+    parents, paths = _parents(sources, kept, state.stored_parents)
     kinds = _kind_decisions(sources, kept, partial)
     sdk_parent = next(
         (
@@ -165,7 +203,8 @@ def _convert_trace(state: _Trace, partial: bool, warnings: Set[str]) -> Dict[str
     for key in ordered:
         source = sources[key]
         item = map_span(source, kinds[key], state.trace_id, parents[key] or sdk_parent, ml_app)
-        links = _links(source, kept, state.trace_id)
+        item["_lapdog_otlp_parent_path"] = paths[key]
+        links = _links(source, targets)
         if links:
             item["span_links"] = links
         output[key] = item
@@ -232,33 +271,57 @@ class OTLPConverter:
     def stage(self, payload: Json, session_token: Optional[str] = None) -> Tuple["OTLPConverter", ConversionResult]:
         """Convert on a copy; accept the returned converter only after storage succeeds.
 
-        Copy only traces in this batch. Unchanged traces share their state until
-        a later batch touches them, keeping retry handling within the same limits.
+        Copy traces in this batch and cached traces that link to them.
+        Other traces share their state until a later batch touches them.
         """
         staged = copy.copy(self)
         staged._traces = self._traces.copy()
-        keys = {(session_token, source.trace_id) for source in source_spans(payload, set())}
+        keys = self._affected_traces(payload, session_token)
         for key in keys:
             if key in staged._traces:
                 staged._traces[key] = copy.deepcopy(staged._traces[key])
         return staged, staged.convert(payload, session_token=session_token)
 
+    def _affected_traces(self, payload: Json, session_token: Optional[str]) -> Set[_TraceKey]:
+        """Include cached traces whose links target this batch, so late targets update those links."""
+        targets = {source.trace_id for source in source_spans(payload, set())}
+        keys = {(session_token, trace_id) for trace_id in targets}
+        for key, state in self._traces.items():
+            if key[0] != session_token or key in keys:
+                continue
+            for source in state.sources.values():
+                for link in source.raw.get("links", []):
+                    try:
+                        target = identifier(link.get("trace_id", ""), 16)
+                    except (ValueError, TypeError):
+                        continue
+                    if target in targets:
+                        keys.add(key)
+        return keys
+
     def _discard(self, key: _TraceKey) -> None:
         self.estimated_bytes -= self._traces.pop(key).size
 
-    def remember_stored_parents(self, spans: List[Json]) -> None:
+    def remember_stored_parents(self, spans: List[Json], session_token: Optional[str] = None) -> None:
         """Retain parent links confirmed by storage for later revisions and retries."""
         for span in spans:
-            state = self._traces.get((None, span["apm_trace_id"]))
+            state = self._traces.get((session_token, span["apm_trace_id"]))
             parent = span["parent_id"]
-            if state is None or parent == "undefined" or parent in state.sources:
+            if state is None or parent == "undefined":
                 continue
+            missing = state.sources[span["span_id"]].parent_id
+            while missing in state.sources and missing not in state.emitted:
+                missing = state.sources[missing].parent_id
+            if not missing or missing in state.sources:
+                continue
+            path = span["_lapdog_otlp_parent_path"]
+            old_size = estimate_size(state.stored_parents) + estimate_size(state.emitted[span["span_id"]])
             state.emitted[span["span_id"]]["parent_id"] = parent
-            if parent not in state.stored_parents:
-                state.stored_parents.add(parent)
-                size = estimate_size(parent)
-                state.size += size
-                self.estimated_bytes += size
+            state.emitted[span["span_id"]]["_lapdog_otlp_parent_path"] = list(path)
+            state.stored_parents[missing] = path[path.index(missing) :]
+            size = estimate_size(state.stored_parents) + estimate_size(state.emitted[span["span_id"]]) - old_size
+            state.size += size
+            self.estimated_bytes += size
         while self._traces and self.max_bytes is not None and self.estimated_bytes > self.max_bytes:
             self._discard(next(iter(self._traces)))
             self.evicted_traces += 1
@@ -272,8 +335,15 @@ class OTLPConverter:
             self._discard(key)
             self.expired_traces += 1
 
-    def convert(self, payload: Json, session_token: Optional[str] = None, partial: bool = False) -> ConversionResult:
+    def convert(
+        self,
+        payload: Json,
+        session_token: Optional[str] = None,
+        partial: bool = False,
+        is_retained: Optional[Callable[[str, str], bool]] = None,
+    ) -> ConversionResult:
         self.expire()
+        affected = self._affected_traces(payload, session_token)
         result = ConversionResult()
         warnings: Set[str] = set()
         touched: Dict[_TraceKey, _Trace] = {}
@@ -293,17 +363,32 @@ class OTLPConverter:
             state.last_seen = self.clock()
             self._traces.move_to_end(key)
             touched[key] = state
+        for key in affected:
+            if key in self._traces:
+                touched.setdefault(key, self._traces[key])
         for key, state in touched.items():
             if _cyclic(state.sources):
                 warning(warnings, "cyclic_trace")
                 state.sources = previous_sources[key]
-            mapped = _convert_trace(state, partial, warnings)
+            if not state.trace_id:
+                state.trace_id = _trace_id(state.sources)
+        targets = {
+            (key[1], span_id): state.trace_id
+            for key, state in self._traces.items()
+            if key[0] == session_token and state.trace_id
+            for span_id, source in state.sources.items()
+            if relevant(source) and not sdk_owned(source)
+        }
+        for key, state in touched.items():
+            mapped = _convert_trace(state, partial, warnings, targets)
             for span_id, span in mapped.items():
                 previous = state.emitted.get(span_id)
                 if previous is None:
                     result.spans.append(copy.deepcopy(span))
                 elif previous != span:
                     result.updates.append(copy.deepcopy(span))
+                elif is_retained is not None and not is_retained(span["trace_id"], span_id):
+                    result.replays.append(copy.deepcopy(span))
                 else:
                     continue
                 if span["parent_id"] == "undefined":
@@ -318,7 +403,7 @@ class OTLPConverter:
                 estimate_size(source.raw) + estimate_size(source.attrs) for source in state.sources.values()
             )
             state.size += sum(estimate_size(span) for span in mapped.values())
-            state.size += sum(estimate_size(parent) for parent in state.stored_parents)
+            state.size += estimate_size(state.stored_parents)
             self.estimated_bytes += state.size
         while (
             len(self._traces) > self.max_traces or self.max_bytes is not None and self.estimated_bytes > self.max_bytes

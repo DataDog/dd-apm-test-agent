@@ -271,11 +271,27 @@ def test_invalid_usage_and_costs_warn_without_dropping_span(name, invalid):
     assert any("token_usage_" in warning or "cost_metrics_" in warning for warning in mapped["collection_errors"])
 
 
-def test_explicit_zero_non_cached_usage_and_cost_survive():
+@pytest.mark.parametrize(
+    "total",
+    [
+        {"gen_ai.usage.total_tokens": 0},
+        {"langfuse.observation.usage_details": '{"total":0}'},
+    ],
+)
+def test_explicit_zero_usage_and_cost_survive(total):
     mapped = only(
-        batch(span(attributes={**CHAT, "gen_ai.usage.non_cached_input_tokens": 0, "gen_ai.cost.estimated_input": 0}))
+        batch(
+            span(
+                attributes={
+                    **CHAT,
+                    **total,
+                    "gen_ai.usage.non_cached_input_tokens": 0,
+                    "gen_ai.cost.estimated_input": 0,
+                }
+            )
+        )
     )
-    assert mapped["metrics"] == {"non_cached_input_tokens": 0, "estimated_input_cost": 0}
+    assert mapped["metrics"] == {"non_cached_input_tokens": 0, "total_tokens": 0, "estimated_input_cost": 0}
 
 
 def test_usd_cost_precedence_currency_and_overflow():
@@ -533,10 +549,11 @@ def test_full_width_trace_ids_and_links_do_not_collide():
         "attributes": attrs({"a.b": "first", "a_b": "second"}),
     }
     different = {**link, "trace_id": base64.b64encode(bytes.fromhex(other_trace)).decode()}
-    mapped = OTLPConverter().convert(batch(span(1, links=[link, different]), span(2), span(1, trace=other_trace)))
+    mapped = OTLPConverter().convert(batch(span(1, links=[link, different]), span(2), span(2, trace=other_trace)))
     first = next(item for item in mapped.spans if item["span_id"] == "1" and item["apm_trace_id"] == TRACE)
     assert first["span_links"][0] == {"trace_id": first["trace_id"], "span_id": "2", "attributes": {"a_b": "first"}}
-    assert first["span_links"][1]["trace_id"] == other_trace
+    target = next(item for item in mapped.spans if item["apm_trace_id"] == other_trace)
+    assert first["span_links"][1]["trace_id"] == target["trace_id"]
     assert len({item["trace_id"] for item in mapped.spans}) == 2
     assert first["trace_id"] == uuid.uuid5(uuid.UUID("f47ac10b-58cc-4372-a567-0e02b2c3d479"), TRACE).hex
 

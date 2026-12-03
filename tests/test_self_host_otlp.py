@@ -67,7 +67,8 @@ def test_staged_conversion_leaves_accepted_state_unchanged():
 
 
 @pytest.mark.parametrize("encoding", ["json", "otlp-json", "protobuf", "gzip"])
-async def test_otlp_direct_intake_and_retry(self_hosted_server, encoding):
+@pytest.mark.parametrize("explicit_total", [None, 0, 99])
+async def test_otlp_direct_intake_and_retry(self_hosted_server, encoding, explicit_total):
     payload = batch(
         current_span(
             attributes={
@@ -76,6 +77,7 @@ async def test_otlp_direct_intake_and_retry(self_hosted_server, encoding):
                 "gen_ai.usage.completion_tokens": 3,
                 "gen_ai.input.messages": '[{"role":"user","content":"hello"}]',
                 "gen_ai.output.messages": '[{"role":"assistant","content":"answer"}]',
+                **({"gen_ai.usage.total_tokens": explicit_total} if explicit_total is not None else {}),
             }
         )
     )
@@ -90,26 +92,33 @@ async def test_otlp_direct_intake_and_retry(self_hosted_server, encoding):
     assert len(stored) == 1
     assert stored[0]["metrics"]["input_tokens"] == 7
     assert stored[0]["metrics"]["output_tokens"] == 3
+    assert stored[0]["metrics"]["total_tokens"] == (10 if explicit_total is None else explicit_total)
+    assert stored[0]["trace"]["total_tokens"] == (10 if explicit_total is None else explicit_total)
     assert stored[0]["meta"]["input"]["messages"] == [{"role": "user", "content": "hello"}]
     assert stored[0]["meta"]["output"]["messages"] == [{"role": "assistant", "content": "answer"}]
 
 
 @pytest.mark.parametrize("loss", ["restart", "eviction"])
+@pytest.mark.parametrize("bridge", [False, True])
 async def test_child_retry_keeps_parent_after_converter_state_loss(
     self_hosted_server,
     self_hosted_server_config,
     clickhouse_process,
     aiohttp_client,
     loss,
+    bridge,
 ):
     client = self_hosted_server
     intake = client.app[INTAKE_KEY]
     if loss == "eviction":
         intake.otlp_converter.max_traces = 1
     parent = current_span(1, attributes={"gen_ai.operation.name": "invoke_agent"})
-    child = current_span(2, parent=1)
+    child = current_span(2, parent=5 if bridge else 1)
     sibling = current_span(3, parent=1)
-    assert (await post(client, batch(parent, child, sibling))).status == 200
+    sources = [parent, child, sibling]
+    if bridge:
+        sources.append(current_span(5, parent=1, attributes={"http.request.method": "POST"}))
+    assert (await post(client, batch(*sources))).status == 200
     before = {item["span_id"]: item for item in await query(client)}
     assert before["2"]["parent_id"] == "1"
     replacement_client = None
@@ -137,6 +146,10 @@ async def test_child_retry_keeps_parent_after_converter_state_loss(
         assert after["2"]["trace_id"] == before["2"]["trace_id"]
         assert after["2"]["parent_id"] == "1"
         assert after["3"]["parent_id"] == "1"
+        # A new unknown parent must not restore the old relationship.
+        child["parent_span_id"] = span(6)["span_id"]
+        assert (await post(client, batch(child))).status == 200
+        assert next(item for item in await query(client) if item["span_id"] == "2")["parent_id"] == "undefined"
         # A later revision can explicitly make the child a root.
         child["parent_span_id"] = ""
         sibling["parent_span_id"] = ""
@@ -290,8 +303,14 @@ async def test_intake_distinguishes_sdk_ownership_from_submission(self_hosted_se
 
 @pytest.mark.parametrize("receiver", ["local", "self-hosted"])
 @pytest.mark.parametrize("child_cost", [None, 250_000_000])
-async def test_nested_llm_costs_stay_on_their_spans(lapdog_agent, self_hosted_server, aiohttp_client, receiver, child_cost):
-    intake = await aiohttp_client(make_otlp_http_app(lapdog_agent.app["agent"])) if receiver == "local" else self_hosted_server
+async def test_nested_llm_costs_stay_on_their_spans(
+    lapdog_agent, self_hosted_server, aiohttp_client, receiver, child_cost
+):
+    intake = (
+        await aiohttp_client(make_otlp_http_app(lapdog_agent.app["agent"]))
+        if receiver == "local"
+        else self_hosted_server
+    )
     queries = lapdog_agent if receiver == "local" else self_hosted_server
     attrs = {
         **CHAT,
@@ -322,3 +341,64 @@ async def test_missing_parent_is_not_taken_from_another_trace(self_hosted_server
     assert (await post(self_hosted_server, batch(child))).status == 200
     stored = {item["span_id"]: item for item in await query(self_hosted_server)}
     assert stored["2"]["parent_id"] == "undefined"
+
+
+@pytest.mark.parametrize("receiver", ["local", "self-hosted"])
+@pytest.mark.parametrize("arrival", ["together", "source-first", "target-first"])
+@pytest.mark.parametrize("sdk_trace_id", [None, "11223344556677889900aabbccddeeff"])
+async def test_links_use_converted_trace_ids(
+    lapdog_agent, self_hosted_server, aiohttp_client, receiver, arrival, sdk_trace_id
+):
+    intake = (
+        await aiohttp_client(make_otlp_http_app(lapdog_agent.app["agent"]))
+        if receiver == "local"
+        else self_hosted_server
+    )
+    backend = lapdog_agent if receiver == "local" else self_hosted_server
+    attributes = CHAT if sdk_trace_id is None else {**CHAT, "llmobs_trace_id": sdk_trace_id}
+    target = current_span(2, attributes=attributes)
+    target["trace_id"] = span(trace="ffffffffffffffff1122334455667788")["trace_id"]
+    external_trace = "88888888888888881122334455667788"
+    source = current_span(1)
+    source["links"] = [
+        {"trace_id": target["trace_id"], "span_id": target["span_id"]},
+        {"trace_id": span(trace=external_trace)["trace_id"], "span_id": span(9)["span_id"]},
+    ]
+    if arrival == "together":
+        assert (await post(intake, batch(source, target))).status == 200
+    else:
+        first, second = (source, target) if arrival == "source-first" else (target, source)
+        assert (await post(intake, batch(first))).status == 200
+        assert (await post(intake, batch(second))).status == 200
+    stored = {item["span_id"]: item for item in await query(backend)}
+    assert stored["1"]["span_links"] == [
+        {"trace_id": stored["2"]["trace_id"], "span_id": "2"},
+        {"trace_id": external_trace, "span_id": "9"},
+    ]
+    if sdk_trace_id is not None:
+        assert stored["2"]["trace_id"] == sdk_trace_id
+
+
+@pytest.mark.parametrize("after_insert", [False, True])
+async def test_failed_link_correction_is_retried(self_hosted_server, monkeypatch, after_insert):
+    target = current_span(2)
+    target["trace_id"] = span(trace="ffffffffffffffff1122334455667788")["trace_id"]
+    source = current_span(1)
+    source["links"] = [{"trace_id": target["trace_id"], "span_id": target["span_id"]}]
+    assert (await post(self_hosted_server, batch(source))).status == 200
+    store = self_hosted_server.app[STORE_KEY]
+    insert = store.insert_spans
+
+    async def fail(spans):
+        if after_insert:
+            await insert(spans)
+        raise ClickHouseError("temporary write failure")
+
+    monkeypatch.setattr(store, "insert_spans", fail)
+    assert (await post(self_hosted_server, batch(target))).status == 503
+    _, retry = self_hosted_server.app[INTAKE_KEY].otlp_converter.stage(batch(target))
+    assert len(retry.spans) == len(retry.updates) == 1
+    monkeypatch.setattr(store, "insert_spans", insert)
+    assert (await post(self_hosted_server, batch(target))).status == 200
+    stored = {item["span_id"]: item for item in await query(self_hosted_server)}
+    assert stored["1"]["span_links"] == [{"trace_id": stored["2"]["trace_id"], "span_id": "2"}]
