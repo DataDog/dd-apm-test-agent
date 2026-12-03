@@ -103,9 +103,7 @@ def _kind_decisions(
         if kinds[key] == "workflow" and not sources[key].first("openinference.span.kind", "langfuse.observation.type")
     }
     matches = {key: value for key, value in matches.items() if value}
-    has_sdk = any(
-        sdk_owned(span) or span.first("llmobs_trace_id", "ai.request.model_provider") for span in sources.values()
-    )
+    has_sdk = any(sdk_owned(span) or span.first("llmobs_trace_id") for span in sources.values())
     inferred = {}
     if not has_sdk and "llm" not in kinds.values():
         usage_below: Set[str] = set()
@@ -116,8 +114,8 @@ def _kind_decisions(
                     usage_below.add(parent)
                     parent = parents[parent]
         owners: Dict[str, str] = {}
-        for key in sorted(matches, key=lambda key: (matches[key] == "generic", int(key))):
-            if matches[key] != "generic" or key not in usage_below:
+        for key in sorted(matches, key=int):
+            if key not in usage_below:
                 response = sources[key].attrs.get("gen_ai.response.id")
                 if response:
                     call = text(
@@ -128,29 +126,20 @@ def _kind_decisions(
                         ]
                     )
                     owners.setdefault(call, key)
-        for key, match in matches.items():
-            if match == "generic":
-                if partial or key in usage_below:
-                    continue
-                parent = parents[key]
-                framework_above = False
-                while parent in kept:
-                    if matches.get(parent) and matches[parent] != "generic":
-                        framework_above = True
-                        break
-                    parent = parents[parent]
-                response = sources[key].attrs.get("gen_ai.response.id")
-                call = text(
-                    [
-                        response,
-                        sources[key].first("gen_ai.request.model", "gen_ai.response.model"),
-                        comparable_usage(token_usage(sources[key], set()), remove_redundant_total=False),
-                    ]
-                )
-                if framework_above or response and owners.get(call) != key:
-                    continue
-                match = "llm"
-            inferred[key] = match
+        for key in matches:
+            if partial or key in usage_below:
+                continue
+            response = sources[key].attrs.get("gen_ai.response.id")
+            call = text(
+                [
+                    response,
+                    sources[key].first("gen_ai.request.model", "gen_ai.response.model"),
+                    comparable_usage(token_usage(sources[key], set()), remove_redundant_total=False),
+                ]
+            )
+            if response and owners.get(call) != key:
+                continue
+            inferred[key] = "llm"
         kinds.update(inferred)
     usage = {key: comparable_usage(token_usage(sources[key], set())) for key in kept if kinds[key] == "llm"}
     children: Dict[str, List[str]] = {}

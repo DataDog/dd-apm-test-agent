@@ -293,7 +293,6 @@ def test_content_and_custom_source_do_not_leak_into_tags():
                     **CHAT,
                     "gen_ai.input.messages": '[{"role":"user","content":"secret"}]',
                     "input.value": "secret",
-                    "ai.prompt.messages": "secret",
                     "source": "custom",
                     "tag.tags": ["source:custom", "team:test"],
                 }
@@ -430,13 +429,12 @@ def test_distinct_nested_usage_is_not_demoted():
     assert [item["meta"]["span"]["kind"] for item in mapped.spans] == ["llm", "llm"]
 
 
-def test_framework_inference_does_not_duplicate_an_explicit_llm_child():
+def test_standard_model_attributes_do_not_duplicate_an_explicit_llm_child():
     wrapper = span(
         1,
         attributes={
-            "gen_ai.operation.name": "call_llm",
-            "gen_ai.system": "gcp.vertex.agent",
             "gen_ai.request.model": "model",
+            "gen_ai.usage.output_tokens": 3,
         },
     )
     mapped = OTLPConverter().convert(batch(wrapper, span(2, parent=1)))
@@ -525,9 +523,9 @@ def test_language_tags_use_runtime_language(language, expected):
     assert [tag for tag in converted["tags"] if tag.startswith("language:")] == ["language:" + expected]
 
 
-def test_invalid_framework_attribute_types_do_not_drop_valid_spans():
+def test_invalid_custom_attribute_types_do_not_drop_valid_spans():
     converted = only(
-        batch(span(attributes={"gen_ai.request.model": "model", "ai.operationId": [], "gen_ai.usage.output_tokens": 3}))
+        batch(span(attributes={"gen_ai.request.model": "model", "custom.attribute": [], "gen_ai.usage.output_tokens": 3}))
     )
     assert converted["meta"]["span"]["kind"] == "llm"
 

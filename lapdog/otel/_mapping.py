@@ -8,7 +8,6 @@ import re
 from typing import Any
 from typing import Optional
 from typing import Set
-from urllib.parse import urlsplit
 
 from ._messages import map_io
 from ._model import Json
@@ -37,7 +36,6 @@ TOKEN_KEYS = {
     "llm.token_count.prompt_details.cache_read": "cache_read_input_tokens",
     "llm.token_count.prompt_details.cache_write": "cache_write_input_tokens",
     "llm.token_count.completion_details.reasoning": "reasoning_output_tokens",
-    "llm.usage.total_tokens": "total_tokens",
 }
 COST_KEYS = {
     "gen_ai.cost.estimated_total": "estimated_total_cost",
@@ -63,48 +61,25 @@ USD_COST_KEYS = {
     "llm.cost.completion_details.reasoning": "reasoning_output_cost",
 }
 PARAMS = ("seed", "frequency_penalty", "max_tokens", "stop_sequences", "temperature", "top_k", "top_p", "choice.count")
-SESSION_KEYS = ("gen_ai.conversation.id", "langfuse.session.id", "session.id", "tfy.request.conversation_id")
+SESSION_KEYS = ("gen_ai.conversation.id", "langfuse.session.id", "session.id")
 RESERVED = {"model_name", "model_provider"}
 
 _KINDS = {
     **dict.fromkeys(
-        ("generate_content", "chat", "text_completion", "completion", "generation", "llm", "chatcompletion", "model"),
+        ("generate_content", "chat", "text_completion", "completion", "generation", "llm"),
         "llm",
     ),
     **dict.fromkeys(("embeddings", "embedding"), "embedding"),
-    **dict.fromkeys(("execute_tool", "tool", "mcp"), "tool"),
-    **dict.fromkeys(("invoke_agent", "create_agent", "agent", "agentresponse"), "agent"),
-    **dict.fromkeys(("step", "trajectory.step"), "step"),
+    **dict.fromkeys(("execute_tool", "tool"), "tool"),
+    **dict.fromkeys(("invoke_agent", "create_agent", "agent"), "agent"),
+    "step": "step",
     **dict.fromkeys(("retriever", "retrieval"), "retrieval"),
-}
-_LITELLM = {
-    **dict.fromkeys(
-        (
-            "acompletion",
-            "atext_completion",
-            "responses",
-            "aresponses",
-            "anthropic_messages",
-            "aanthropic_messages",
-            "agenerate_content",
-            "generate_content_stream",
-            "agenerate_content_stream",
-        ),
-        "llm",
-    ),
-    "aembedding": "embedding",
-}
-_VERCEL = {
-    "ai.generateText.doGenerate",
-    "ai.streamText.doStream",
-    "ai.generateObject.doGenerate",
-    "ai.streamObject.doStream",
 }
 
 
 def relevant(span: SourceSpan) -> bool:
     return any(key.startswith("gen_ai.") for key in span.attrs) or bool(
-        span.first("openinference.span.kind", "langfuse.observation.type", "tfy.span_type")
+        span.first("openinference.span.kind", "langfuse.observation.type")
     )
 
 
@@ -121,8 +96,6 @@ def span_kind(span: SourceSpan, warnings: Set[str]) -> str:
         "gen_ai.operation.name",
         "langfuse.observation.type",
         "openinference.span.kind",
-        "tfy.span_type",
-        "llm.request.type",
     )
     if not operation:
         warning(warnings, "operation_missing")
@@ -130,28 +103,12 @@ def span_kind(span: SourceSpan, warnings: Set[str]) -> str:
 
 
 def inferred_kind(span: SourceSpan) -> str:
-    """Return a framework match, or 'generic' for the conservative generic rule."""
+    """Infer an LLM span from model, response, and usage attributes."""
     attrs = span.attrs
-    if attrs.get("otel.library.name") == "litellm" or span.raw.get("name") == "litellm_request":
-        return _LITELLM.get(text(span.first("gen_ai.operation.name", "llm.request.type")), "")
-    if text(attrs.get("ai.operationId")) in _VERCEL:
-        return "llm"
-    if attrs.get("gen_ai.operation.name") == "call_llm" or (
-        attrs.get("gen_ai.system") == "gcp.vertex.agent"
-        and attrs.get("gen_ai.request.model")
-        and not attrs.get("gen_ai.tool.name")
-    ):
-        return "llm"
-    if attrs.get("logfire.msg_template") == "Chat completion with {gen_ai.request.model!r}":
-        return "llm"
     excluded = (
         "gen_ai.operation.name",
-        "llm.request.type",
         "openinference.span.kind",
         "langfuse.observation.type",
-        "tfy.span_type",
-        "agentops.span.kind",
-        "traceloop.span.kind",
         "gen_ai.tool.name",
         "gen_ai.tool.call.id",
         "gen_ai.agent.name",
@@ -211,17 +168,6 @@ def token_usage(span: SourceSpan, warnings: Set[str]) -> Json:
                     number = _number(value, warnings, "token_usage")
                     if number is not None:
                         result[target] = number
-    for suffix, target in (
-        ("input_tokens", "input_tokens"),
-        ("output_tokens", "output_tokens"),
-        ("cache_read_input_tokens", "cache_read_input_tokens"),
-        ("cache_creation_input_tokens", "cache_write_input_tokens"),
-    ):
-        source = "tfy.model.metric." + suffix
-        if source in span.attrs and target not in result:
-            number = _number(span.attrs[source], warnings, "token_usage")
-            if number is not None:
-                result[target] = number
     return result
 
 
@@ -247,11 +193,6 @@ def cost_metrics(span: SourceSpan, warnings: Set[str]) -> Json:
             number = _number(span.attrs[source], warnings, "cost_metrics", zero=True)
             if number is not None:
                 result[target] = number
-    source = "tfy.model.metric.cost_in_usd"
-    if source in span.attrs and "estimated_total_cost" not in result:
-        number = _number(span.attrs[source], warnings, "cost_metrics", zero=True)
-        if number is not None:
-            result["estimated_total_cost"] = number * 1_000_000_000
     for source, target in USD_COST_KEYS.items():
         if source not in span.attrs:
             continue
@@ -268,48 +209,6 @@ def cost_metrics(span: SourceSpan, warnings: Set[str]) -> Json:
     return result
 
 
-def _truefoundry_provider(span: SourceSpan) -> str:
-    provider = str(span.attrs.get("tfy.model.provider_integration_type", "")).strip().lower()
-    if provider:
-        return {
-            "aws-bedrock": "aws.bedrock",
-            "azure-open-ai": "azure.ai.openai",
-            "azure-openai": "azure.ai.openai",
-            "google-vertex": "gcp.vertex_ai",
-            "google-vertex-ai": "gcp.vertex_ai",
-            "google-gemini": "google",
-            "mistral-ai": "mistral",
-            "together-ai": "together_ai",
-        }.get(provider, provider)
-    try:
-        host = urlsplit(str(span.attrs.get("tfy.model.request_url", ""))).hostname or ""
-    except ValueError:
-        return ""
-    hosts = {
-        "api.openai.com": "openai",
-        "api.anthropic.com": "anthropic",
-        "generativelanguage.googleapis.com": "google",
-        "api.mistral.ai": "mistral",
-        "api.cohere.com": "cohere",
-        "api.cohere.ai": "cohere",
-        "api.groq.com": "groq",
-        "api.deepseek.com": "deepseek",
-        "api.x.ai": "xai",
-        "openai.azure.com": "azure.ai.openai",
-        "services.ai.azure.com": "azure.ai.openai",
-    }
-    for suffix, name in hosts.items():
-        if host == suffix or host.endswith("." + suffix):
-            return name
-    if re.fullmatch(
-        r"(?:bedrock-runtime(?:-fips)?\.[a-z0-9-]+\.amazonaws\.com(?:\.cn)?|bedrock-mantle\.[a-z0-9-]+\.api\.aws)", host
-    ):
-        return "aws.bedrock"
-    if re.fullmatch(r"(?:[a-z0-9-]+-)?aiplatform\.googleapis\.com", host):
-        return "gcp.vertex_ai"
-    return "google" if host.endswith(".googleapis.com") else ""
-
-
 def _model_info(span: SourceSpan, kind: str, warnings: Set[str]) -> Json:
     provider = span.first(
         "gen_ai.provider.name",
@@ -317,27 +216,14 @@ def _model_info(span: SourceSpan, kind: str, warnings: Set[str]) -> Json:
         "langfuse.observation.metadata.ls_provider",
         "llm.provider",
         "llm.system",
-    ) or _truefoundry_provider(span)
+    )
     model = span.first(
         "gen_ai.response.model",
         "gen_ai.request.model",
         "langfuse.observation.model.name",
         "llm.model_name",
         "embedding.model_name",
-        "tfy.model.provider_model_name",
-        "tfy.model.name",
-        "tfy.request.model_name",
     )
-    if provider == "strands-agents" and span.attrs.get("gen_ai.request.model"):
-        composite = str(span.attrs["gen_ai.request.model"])
-        match = re.match(
-            r"^(?:[a-z]{2}(?:-[a-z]+-\d)?\.)?(ai21|amazon|anthropic|cohere|meta|stability|openai|google)\.(.+)$",
-            composite,
-        )
-        if match:
-            provider, model = match.groups()
-        else:
-            warning(warnings, "strands_model_malformed")
     provider, model = text(provider), text(model)
     needs_model = kind in ("llm", "embedding") or span.attrs.get("openinference.span.kind") in ("LLM", "EMBEDDING")
     result = {}
@@ -376,10 +262,6 @@ def _metadata(span: SourceSpan, meta: Json, warnings: Set[str]) -> None:
         ("tool_description", ("gen_ai.tool.description", "tool.description")),
         ("tool_type", ("gen_ai.tool.type",)),
         ("tool_parameters", ("tool.parameters",)),
-        ("guardrail_result", ("tfy.guardrail.result",)),
-        ("triggered_guardrails", ("tfy.triggered_guardrail_fqns",)),
-        ("mcp_method", ("tfy.mcp_server.method",)),
-        ("created_by_subject", ("tfy.request.created_by_subject",)),
     ):
         value = span.first(*keys)
         if value != "":
@@ -428,16 +310,6 @@ def _metadata(span: SourceSpan, meta: Json, warnings: Set[str]) -> None:
                     if key.startswith(prefix) and key[len(prefix) :] not in RESERVED
                 }
             )
-    if attrs.get("tfy.span_type"):
-        prefix = "tfy.request.metadata."
-        metadata.update(
-            {
-                key[len(prefix) :]: value
-                for key, value in attrs.items()
-                if key.startswith(prefix) and key[len(prefix) :] not in RESERVED
-            }
-        )
-        _merge_metadata(metadata, attrs.get("tfy.request.metadata"), warnings)
     if attrs.get("openinference.span.kind"):
         for key in ("llm.invocation_parameters", "metadata"):
             _merge_metadata(metadata, attrs.get(key), warnings)
@@ -535,19 +407,8 @@ def _tags(span: SourceSpan, ml_app: str, session: str) -> Any:
             "metadata",
             "tag.tags",
             "tool.parameters",
-            "tfy.input",
-            "tfy.output",
-            "tfy.input_short_hand",
-            "tfy.prompt_variables",
-            "tfy.request.metadata",
-            "tfy.request.created_by_subject_teams",
             "source",
             "language",
-            "ai.prompt",
-            "ai.prompt.messages",
-            "ai.response.text",
-            "ai.response.object",
-            "ai.response.toolCalls",
         }
     )
     known_genai = {
@@ -578,10 +439,6 @@ def _tags(span: SourceSpan, ml_app: str, session: str) -> Any:
         "langfuse.internal.",
         "langfuse.observation.metadata.",
         "langfuse.trace.metadata.",
-        "tfy.model.metric.",
-        "tfy.mcp_server.metric.",
-        "tfy.guardrail.metric.",
-        "tfy.request.metadata.",
         "gen_ai.prompt.",
         "gen_ai.completion.",
     )
@@ -622,7 +479,7 @@ def map_span(span: SourceSpan, kind: str, trace_id: str, parent_id: str, ml_app:
         meta.setdefault("error.message", span.raw["status"]["message"])
     metrics = token_usage(span, warnings)
     metrics.update(cost_metrics(span, warnings))
-    name = span.first("gen_ai.tool.name", "tool.name", "tfy.mcp_server.primitive_name")
+    name = span.first("gen_ai.tool.name", "tool.name")
     if kind == "agent" and span.attrs.get("gen_ai.agent.name"):
         name = span.attrs["gen_ai.agent.name"]
     if kind == "tool" and not name and str(span.attrs.get("langfuse.observation.type", "")).lower() != "tool":

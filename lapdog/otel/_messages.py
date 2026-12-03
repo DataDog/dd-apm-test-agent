@@ -316,47 +316,6 @@ def _vendor_messages(raw: Any, role: str) -> List[Json]:
     return [{"role": role, "content": display}]
 
 
-def _truefoundry_messages(raw: Any, role: str, include_system: bool) -> List[Json]:
-    value = _unwrap(raw)
-    if not isinstance(value, dict):
-        return _vendor_messages(raw, role)
-    messages: List[Json] = []
-    if role == "user":
-        if include_system and value.get("system"):
-            system = value["system"]
-            messages.append({"role": "system", "content": system})
-        content = value.get("messages", value.get("contents", value.get("input")))
-        if isinstance(content, str):
-            messages.append({"role": role, "content": content})
-        elif isinstance(content, list):
-            messages.extend(item if isinstance(item, dict) else {"role": role, "content": item} for item in content)
-    else:
-        for choice in value.get("choices", []):
-            if isinstance(choice, dict):
-                messages.append(choice.get("message", {"role": role, "content": choice.get("text", "")}))
-        if not messages:
-            content = value.get("output", value.get("content", value.get("candidates")))
-            if isinstance(content, list):
-                if content and all(isinstance(item, dict) and item.get("type") for item in content):
-                    if any(item.get("type") == "message" for item in content):
-                        messages.extend(item for item in content if isinstance(item, dict))
-                    else:
-                        messages.append({"role": role, "content": content})
-                else:
-                    messages.extend(item.get("content", item) for item in content if isinstance(item, dict))
-    output = []
-    for message in messages:
-        if not isinstance(message, dict):
-            continue
-        if message.get("type") in ("function_call", "function_call_output"):
-            output.append({"role": role, "parts": [_provider_part(message, set())]})
-        elif "parts" in message and "role" not in message:
-            output.append({"role": role, "content": message["parts"]})
-        else:
-            output.append(message)
-    return output or _vendor_messages(raw, role)
-
-
 def _indexed_messages(attrs: Json, prefix: str, openinference: bool, warnings: Set[str]) -> List[Json]:
     result = []
     for group in indexed(attrs, prefix):
@@ -477,10 +436,6 @@ def _selected_messages(span: SourceSpan, warnings: Set[str]) -> Tuple[Any, Any, 
                 attrs["langfuse.observation." + ("input" if side == 0 else "output")], role
             )
             raw[side] = True
-        tfy = attrs.get("tfy.input" if side == 0 else "tfy.output")
-        if not selected[index] and tfy:
-            selected[index] = _truefoundry_messages(tfy, role, not bool(selected[0]))
-            raw[side] = True
         if not selected[index]:
             oi = _indexed_messages(
                 attrs, "llm.input_messages." if side == 0 else "llm.output_messages.", True, warnings
@@ -568,12 +523,6 @@ def map_io(span: SourceSpan, kind: str, warnings: Set[str]) -> Json:
             "gen_ai.tool.call.result",
             "input.value",
             "output.value",
-            "tfy.input",
-            "tfy.output",
-            "ai.prompt.messages",
-            "ai.response.text",
-            "ai.response.object",
-            "ai.response.toolCalls",
             "langfuse.observation.input",
             "langfuse.observation.output",
         )
@@ -622,11 +571,6 @@ def map_io(span: SourceSpan, kind: str, warnings: Set[str]) -> Json:
                 break
         if not docs and attrs.get("langfuse.observation.input"):
             docs = _documents(attrs["langfuse.observation.input"], warnings)
-        if not docs and attrs.get("tfy.input"):
-            value = _unwrap(attrs["tfy.input"])
-            value = value.get("input", attrs["tfy.input"]) if isinstance(value, dict) else value
-            values = value if isinstance(value, list) else [value]
-            docs = [{"text": item} for item in values if isinstance(item, str) and item]
         if not docs:
             docs = [
                 {"text": item["embedding.text"]}
@@ -647,22 +591,6 @@ def map_io(span: SourceSpan, kind: str, warnings: Set[str]) -> Json:
             query = attrs.get("input.value", "")
         if docs or query:
             return {"input": {"value": text(query)}, "output": {"documents": docs}}
-    if kind == "llm" and attrs.get("ai.operationId"):
-        if not prompts and attrs.get("ai.prompt.messages"):
-            prompts = _vendor_messages(attrs["ai.prompt.messages"], "user")
-            raw[0] = True
-        if not completions:
-            parts: List[Json] = []
-            value = attrs.get("ai.response.text", attrs.get("ai.response.object"))
-            if value:
-                parts.append({"type": "text", "content": value})
-            calls = _unwrap(attrs.get("ai.response.toolCalls", []))
-            if isinstance(calls, list):
-                parts.extend(
-                    _provider_part(dict(call, type="tool-call"), warnings) for call in calls if isinstance(call, dict)
-                )
-            if parts:
-                completions = [{"role": "assistant", "parts": parts}]
     result: Json = {}
     instructions = _unwrap(system)
     if isinstance(instructions, list):
@@ -686,7 +614,7 @@ def map_io(span: SourceSpan, kind: str, warnings: Set[str]) -> Json:
             result[side] = {"messages": messages}
             continue
         vendor_raw = span.first(
-            "input.value" if side == "input" else "output.value", "langfuse.observation." + side, "tfy." + side
+            "input.value" if side == "input" else "output.value", "langfuse.observation." + side
         )
         if (
             vendor_raw

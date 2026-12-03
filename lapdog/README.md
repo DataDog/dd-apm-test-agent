@@ -281,8 +281,8 @@ Use your configured port if you changed the defaults. The trace-specific HTTP
 endpoint must include `/v1/traces`; gRPC uses no path.
 
 Your app must initialize its OTel instrumentation, tracer provider, and exporter.
-Lapdog converts supported AI spans to LLM Observability spans for display in the
-dashboard and, when configured, forwarding.
+Lapdog maps OTel GenAI, OpenInference, and Langfuse attributes to LLM Observability
+spans for display in the dashboard and, when configured, forwarding.
 
 ---
 

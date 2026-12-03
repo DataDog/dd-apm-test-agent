@@ -6,11 +6,6 @@
       "expected": {"meta":{"span":{"kind":"llm"},"model_provider":"openai","model_name":"served","metadata":{"temperature":0},"input":{"messages":[{"role":"user","content":"hello"}]},"output":{"messages":[{"role":"assistant","content":"answer"}]}},"metrics":{"input_tokens":7,"output_tokens":3}}
     },
     {
-      "name":"openllmetry-indexed",
-      "attributes":{"llm.request.type":"chat","gen_ai.system":"openai","gen_ai.request.model":"model","gen_ai.prompt.0.role":"user","gen_ai.prompt.0.content":"hello","gen_ai.completion.0.role":"assistant","gen_ai.completion.0.content":"answer","gen_ai.usage.prompt_tokens":7,"gen_ai.usage.completion_tokens":3},
-      "expected":{"meta":{"span":{"kind":"llm"},"model_provider":"openai","input":{"messages":[{"role":"user","content":"hello"}]},"output":{"messages":[{"role":"assistant","content":"answer"}]}},"metrics":{"prompt_tokens":7,"completion_tokens":3}}
-    },
-    {
       "name":"openinference-indexed",
       "attributes":{"openinference.span.kind":"LLM","llm.model_name":"model","llm.provider":"openai","llm.input_messages.0.message.role":"user","llm.input_messages.0.message.content":"hello","llm.output_messages.0.message.role":"assistant","llm.output_messages.0.message.content":"answer","llm.token_count.prompt":7,"llm.token_count.completion":3},
       "expected":{"meta":{"span":{"kind":"llm"},"model_provider":"openai","model_name":"model","input":{"messages":[{"role":"user","content":"hello"}]},"output":{"messages":[{"role":"assistant","content":"answer"}]}},"metrics":{"prompt_tokens":7,"completion_tokens":3}}
@@ -21,41 +16,8 @@
       "expected":{"session_id":"session","meta":{"span":{"kind":"llm"},"model_provider":"openai","input":{"messages":[{"role":"user","content":"hello"}]},"output":{"messages":[{"role":"assistant","content":"answer"}]}},"metrics":{"input_tokens":7,"output_tokens":3}}
     },
     {
-      "name":"vercel-ai-v5",
-      "span_name":"ai.generateText.doGenerate",
-      "attributes":{"ai.operationId":"ai.generateText.doGenerate","gen_ai.system":"openai","gen_ai.request.model":"model","ai.prompt.messages":"[{\"role\":\"user\",\"content\":\"hello\"}]","ai.response.text":"answer","gen_ai.usage.prompt_tokens":7,"gen_ai.usage.completion_tokens":3},
-      "expected":{"meta":{"span":{"kind":"llm"},"input":{"messages":[{"role":"user","content":"hello"}]},"output":{"messages":[{"role":"assistant","content":"answer"}]}},"metrics":{"prompt_tokens":7,"completion_tokens":3}}
-    },
-    {
-      "name":"litellm",
-      "scope":"litellm",
-      "attributes":{"gen_ai.operation.name":"acompletion","gen_ai.system":"openai","gen_ai.request.model":"model","gen_ai.usage.input_tokens":7,"gen_ai.usage.output_tokens":3},
-      "expected":{"meta":{"span":{"kind":"llm"},"model_provider":"openai","model_name":"model"},"metrics":{"input_tokens":7,"output_tokens":3}}
-    },
-    {
-      "name":"google-adk",
-      "attributes":{"gen_ai.operation.name":"call_llm","gen_ai.system":"gcp.vertex.agent","gen_ai.request.model":"model","gen_ai.usage.input_tokens":7,"gen_ai.usage.output_tokens":3},
-      "expected":{"meta":{"span":{"kind":"llm"},"model_provider":"gcp.vertex.agent"},"metrics":{"input_tokens":7,"output_tokens":3}}
-    },
-    {
-      "name":"logfire",
-      "attributes":{"logfire.msg_template":"Chat completion with {gen_ai.request.model!r}","gen_ai.system":"openai","gen_ai.request.model":"model","gen_ai.usage.input_tokens":7,"gen_ai.usage.output_tokens":3},
-      "expected":{"meta":{"span":{"kind":"llm"},"model_provider":"openai"},"metrics":{"input_tokens":7,"output_tokens":3}}
-    },
-    {
-      "name":"truefoundry",
-      "attributes":{"tfy.span_type":"ChatCompletion","tfy.model.name":"display","tfy.model.provider_model_name":"served","tfy.model.provider_integration_type":"azure-openai","tfy.input":"{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}","tfy.output":"{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"answer\"}}]}","tfy.model.metric.input_tokens":7,"tfy.model.metric.output_tokens":3,"tfy.model.metric.cost_in_usd":0.000001,"tfy.request.metadata":"{\"team\":\"test\",\"model_name\":\"must-not-override\"}"},
-      "expected":{"meta":{"span":{"kind":"llm"},"model_provider":"azure.ai.openai","model_name":"served","metadata":{"team":"test"},"input":{"messages":[{"role":"user","content":"hello"}]},"output":{"messages":[{"role":"assistant","content":"answer"}]}},"metrics":{"input_tokens":7,"output_tokens":3,"estimated_total_cost":1000}}
-    },
-    {
-      "name":"claude-platform",
-      "scope":"com.anthropic.claude-platform",
-      "attributes":{"gen_ai.operation.name":"chat","gen_ai.provider.name":"anthropic","gen_ai.request.model":"claude","gen_ai.usage.input_tokens":7,"gen_ai.usage.output_tokens":3},
-      "expected":{"meta":{"span":{"kind":"llm"},"model_provider":"anthropic","model_name":"claude"},"metrics":{"input_tokens":7,"output_tokens":3}}
-    },
-    {
-      "name":"claude-sdk",
-      "scope":"com.anthropic.sdk.python",
+      "name":"genai-provider-scope",
+      "scope":"com.example.sdk",
       "attributes":{"gen_ai.operation.name":"chat","gen_ai.provider.name":"anthropic","gen_ai.request.model":"claude","gen_ai.usage.input_tokens":7,"gen_ai.usage.output_tokens":3},
       "expected":{"meta":{"span":{"kind":"llm"},"model_provider":"anthropic","model_name":"claude"},"metrics":{"input_tokens":7,"output_tokens":3}}
     },
