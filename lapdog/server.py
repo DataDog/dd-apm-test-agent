@@ -2,6 +2,8 @@
 
 import gzip
 from typing import Any
+from typing import Awaitable
+from typing import Callable
 from typing import List
 from typing import Optional
 
@@ -91,7 +93,9 @@ def extend_app(app: web.Application) -> web.Application:
     agent.otlp_trace_listener = otlp_intake.ingest
     app["lapdog_otlp_intake"] = otlp_intake
 
-    async def reset_otlp_session(request: web.Request, handler: Any) -> web.StreamResponse:
+    async def reset_otlp_session(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
         clearing = request.match_info.handler == agent.handle_session_clear
         previous_requests = list(agent._requests) if clearing else []
         response = await handler(request)
