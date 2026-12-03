@@ -103,7 +103,12 @@ def _kind_decisions(
         if kinds[key] == "workflow" and not sources[key].first("openinference.span.kind", "langfuse.observation.type")
     }
     matches = {key: value for key, value in matches.items() if value}
-    has_sdk = any(sdk_owned(span) or span.first("llmobs_trace_id") for span in sources.values())
+    has_sdk = any(
+        sdk_owned(span)
+        or str(span.attrs.get("_dd.llmobs.submitted", "")) == "1"
+        or span.first("llmobs_trace_id")
+        for span in sources.values()
+    )
     inferred = {}
     if not has_sdk and "llm" not in kinds.values():
         usage_below: Set[str] = set()

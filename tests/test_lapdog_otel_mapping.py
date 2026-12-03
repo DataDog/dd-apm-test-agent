@@ -117,11 +117,49 @@ def test_only_llm_related_spans_are_converted():
         ("_dd.llmobs.enabled", 0),
         ("_dd.llmobs.enabled", 1),
         ("_dd.llmobs.artificial_gen_ai_tags", "true"),
-        ("_dd.llmobs.submitted", "1"),
+        ("_dd.llmobs.artificial_gen_ai_tags", "false"),
+        ("_dd.llmobs.artificial_gen_ai_tags", False),
     ],
 )
 def test_sdk_owned_spans_are_skipped(marker, value):
     assert OTLPConverter().convert(batch(span(attributes={**CHAT, marker: value}))).spans == []
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_empty_artificial_marker_does_not_establish_sdk_ownership(value):
+    mapped = only(batch(span(attributes={**CHAT, "_dd.llmobs.artificial_gen_ai_tags": value})))
+    assert mapped["meta"]["span"]["kind"] == "llm"
+
+
+def test_submitted_marker_does_not_drop_an_explicit_llm_span():
+    mapped = only(batch(span(attributes={**CHAT, "_dd.llmobs.submitted": "1"})))
+    assert mapped["meta"]["span"]["kind"] == "llm"
+
+
+@pytest.mark.parametrize("on_other_span", [False, True])
+def test_submitted_marker_suppresses_generic_llm_inference(on_other_span):
+    attributes = {"gen_ai.request.model": "model", "gen_ai.usage.output_tokens": 3}
+    marker = {"_dd.llmobs.submitted": "1"}
+    spans = [span(1, attributes=attributes if on_other_span else {**attributes, **marker})]
+    if on_other_span:
+        spans.append(span(2, attributes={"http.request.method": "GET", **marker}))
+    mapped = only(batch(*spans))
+    assert mapped["meta"]["span"]["kind"] == "workflow"
+
+
+@pytest.mark.parametrize("side", ["input", "output"])
+@pytest.mark.parametrize("role", [123, None, True, [], {}])
+def test_non_string_message_roles_default_to_user(side, role):
+    messages = [{"role": role, "content": "hello"}]
+    mapped = only(batch(span(attributes={**CHAT, f"gen_ai.{side}.messages": json.dumps(messages)})))
+    assert mapped["meta"][side]["messages"] == [{"role": "user", "content": "hello"}]
+
+
+@pytest.mark.parametrize("role", ["", "user", "assistant", "system", "tool", "custom"])
+def test_string_message_roles_are_preserved(role):
+    messages = [{"role": role, "content": "hello"}]
+    mapped = only(batch(span(attributes={**CHAT, "gen_ai.input.messages": json.dumps(messages)})))
+    assert mapped["meta"]["input"]["messages"] == messages
 
 
 def test_event_precedence_and_legacy_fallback():

@@ -186,6 +186,8 @@ def _tool_call(part: Json) -> Json:
 
 def normalize_message(message: Json, default_role: str, warnings: Set[str]) -> Json:
     role = message.get("role", default_role)
+    if not isinstance(role, str):
+        role = default_role
     result: Json = {"role": role}
     parts = message.get("parts")
     content = message.get("content", message.get("refusal", ""))

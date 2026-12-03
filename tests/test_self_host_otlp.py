@@ -224,13 +224,25 @@ async def test_concurrent_exports_keep_latest_span(self_hosted_server, monkeypat
     assert stored[0]["meta"]["input"]["messages"][0]["content"] == "new"
 
 
-async def test_sdk_owned_and_ordinary_spans_are_not_stored(self_hosted_server):
+async def test_intake_distinguishes_sdk_ownership_from_submission(self_hosted_server):
     response = await post(
         self_hosted_server,
         batch(
             current_span(attributes={"http.request.method": "GET"}),
             current_span(2, attributes={**CHAT, "_dd.llmobs.enabled": 1}),
+            current_span(
+                3,
+                attributes={
+                    **CHAT,
+                    "_dd.llmobs.submitted": "1",
+                    "gen_ai.input.messages": '[{"role":123,"content":"hello"}]',
+                },
+            ),
         ),
     )
     assert response.status == 200
-    assert await query(self_hosted_server) == []
+    stored = await query(self_hosted_server)
+    assert len(stored) == 1
+    assert stored[0]["span_id"] == "3"
+    assert stored[0]["kind"] == "llm"
+    assert stored[0]["meta"]["input"]["messages"] == [{"role": "user", "content": "hello"}]

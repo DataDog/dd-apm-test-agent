@@ -84,10 +84,10 @@ def relevant(span: SourceSpan) -> bool:
 
 
 def sdk_owned(span: SourceSpan) -> bool:
+    """Identify SDK-owned spans; a submission marker alone does not establish ownership."""
     return (
         "_dd.llmobs.enabled" in span.attrs
-        or bool(span.attrs.get("_dd.llmobs.artificial_gen_ai_tags"))
-        or str(span.attrs.get("_dd.llmobs.submitted", "")) == "1"
+        or span.attrs.get("_dd.llmobs.artificial_gen_ai_tags") not in (None, "")
     )
 
 
