@@ -148,12 +148,14 @@ def test_event_precedence_and_legacy_fallback():
 
 
 def test_meta_events_precede_native_span_events():
-    event = lambda message: [
-        {
-            "name": "gen_ai.client.inference.operation.details",
-            "attributes": attrs({"gen_ai.input.messages": json.dumps([{"role": "user", "content": message}])}),
-        }
-    ]
+    def event(message):
+        return [
+            {
+                "name": "gen_ai.client.inference.operation.details",
+                "attributes": attrs({"gen_ai.input.messages": json.dumps([{"role": "user", "content": message}])}),
+            }
+        ]
+
     mapped = only(batch(span(attributes={**CHAT, "events": json.dumps(event("meta"))}, events=event("native"))))
     assert mapped["meta"]["input"]["messages"][0]["content"] == "meta"
 
