@@ -253,7 +253,8 @@ async def test_grpc_preserves_otlp_status_errors(agent_app, aiohttp_server, expo
         async with grpc_aio.insecure_channel(f"127.0.0.1:{grpc_port}") as channel:
             call = TraceServiceStub(channel).Export(export_request)
             response = await call
-            assert dict(await call.trailing_metadata())["http-status"] == "400"
+            metadata = {key: value for key, value in await call.trailing_metadata()}
+            assert metadata["http-status"] == "400"
             assert response.partial_success.rejected_spans == 1
             assert response.partial_success.error_message == f"HTTP 400: {message}"
     finally:
