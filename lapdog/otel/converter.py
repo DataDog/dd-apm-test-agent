@@ -145,20 +145,33 @@ def _kind_decisions(sources: Dict[str, SourceSpan], kept: Set[str], partial: boo
     return kinds
 
 
-def restore_links(spans: List[Json], lookup: Callable[[str, str], Optional[Json]]) -> None:
-    """Reuse stored resolutions only for links with the same original OTel target."""
+def unresolved_link_targets(spans: List[Json]) -> Set[Tuple[str, str]]:
+    """Return original OTel identities whose converted trace IDs are not yet known."""
+    return {
+        (link["trace_id"], link["span_id"])
+        for span in spans
+        for link in span.get("_lapdog_otlp_links", [])
+        if not link["resolved"]
+    }
+
+
+def restore_links(
+    spans: List[Json],
+    lookup: Callable[[str, str], Optional[Json]],
+    targets: Optional[Dict[Tuple[str, str], str]] = None,
+) -> None:
+    """Resolve original OTel targets from retained targets or an earlier source version."""
     for span in spans:
         originals = span.get("_lapdog_otlp_links", [])
         if not any(not link["resolved"] for link in originals):
             continue
-        previous = lookup(span["trace_id"], span["span_id"])
-        if previous is None:
-            continue
+        previous = lookup(span["trace_id"], span["span_id"]) or {}
         known = {
             (original["trace_id"], original["span_id"]): link["trace_id"]
             for original, link in zip(previous.get("_lapdog_otlp_links", []), previous.get("span_links", []))
             if original["resolved"]
         }
+        known.update(targets or {})
         for original, link in zip(originals, span.get("span_links", [])):
             target = known.get((original["trace_id"], original["span_id"]))
             if not original["resolved"] and target is not None:

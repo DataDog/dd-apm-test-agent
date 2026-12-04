@@ -1634,6 +1634,24 @@ class InMemorySpanBackend:
             None,
         )
 
+    def get_converted_targets(self, token: Optional[str], targets: Set[Tuple[str, str]]) -> Dict[Tuple[str, str], str]:
+        """Find converted trace IDs by original OTel identity within one retained session."""
+        if not targets:
+            return {}
+        span_ids = {span_id for _, span_id in targets}
+        requests = {
+            id(owner): owner
+            for (session, _, span_id), owner in self._converted_requests.items()
+            if session == token and span_id in span_ids
+        }
+        resolved = {}
+        for request in requests.values():
+            for span in request.get(_DECODED_SPANS_KEY, []):
+                key = (span.get("apm_trace_id", ""), span["span_id"])
+                if key in targets:
+                    resolved[key] = span["trace_id"]
+        return resolved
+
     def store_converted_spans(self, request: Request, spans: List[Dict[str, Any]]) -> None:
         """Apply full replacements to request-backed storage and its memory budget."""
         token = request.get("session_token")

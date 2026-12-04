@@ -145,6 +145,44 @@ async def test_converted_spans_follow_request_eviction(otlp, lapdog_agent):
     assert len(await query(lapdog_agent)) == 1
 
 
+async def test_stored_link_targets_respect_sessions_and_eviction(otlp, lapdog_agent):
+    converter = lapdog_agent.app["lapdog_otlp_intake"].converter
+    memory = lapdog_agent.app["llmobs_event_platform_api"]
+    target_trace = "ffffffffffffffff1122334455667788"
+    sdk_trace_id = "11223344556677889900aabbccddeeff"
+    await send(otlp, span(2, trace=target_trace, attributes={**CHAT, "llmobs_trace_id": sdk_trace_id}), token="target")
+    link = {"trace_id": span(trace=target_trace)["trace_id"], "span_id": span(2)["span_id"]}
+    converter.clear()
+    await send(otlp, span(3, links=[link]), token="other")
+    source = next(item for item in memory.get_llmobs_spans("other") if item["span_id"] == "3")
+    assert source["span_links"] == [{"trace_id": target_trace, "span_id": "2"}]
+    converter.clear()
+    await send(
+        otlp,
+        span(
+            4,
+            links=[
+                link,
+                {**link, "span_id": span(9)["span_id"]},
+                {**link, "trace_id": span(trace="88888888888888881122334455667788")["trace_id"]},
+            ],
+        ),
+        token="target",
+    )
+    source = next(item for item in memory.get_llmobs_spans("target") if item["span_id"] == "4")
+    assert source["span_links"] == [
+        {"trace_id": sdk_trace_id, "span_id": "2"},
+        {"trace_id": target_trace, "span_id": "9"},
+        {"trace_id": "88888888888888881122334455667788", "span_id": "2"},
+    ]
+    converter.clear()
+    lapdog_agent.app["agent"].max_request_bytes = 1
+    await send(otlp, span(5, links=[link]), token="target")
+    assert lapdog_agent.app["agent"].evicted_requests > 0
+    source = next(item for item in memory.get_llmobs_spans("target") if item["span_id"] == "5")
+    assert source["span_links"] == [{"trace_id": target_trace, "span_id": "2"}]
+
+
 @pytest.mark.parametrize("token", [None, "retry-session"])
 async def test_identical_export_after_request_eviction(otlp, lapdog_agent, self_hosted_server, token):
     forwarding = lapdog_agent.app["lapdog_forwarding"]

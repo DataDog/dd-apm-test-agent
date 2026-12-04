@@ -420,6 +420,7 @@ async def test_sdk_parent_hints_survive_retries(lapdog_agent, self_hosted_server
 @pytest.mark.parametrize("receiver", ["local", "self-hosted"])
 @pytest.mark.parametrize("loss", ["target-expiry", "all-expiry", "reset"])
 @pytest.mark.parametrize("sdk_trace_id", [None, "11223344556677889900aabbccddeeff"])
+@pytest.mark.parametrize("new_source", [False, True])
 async def test_resolved_links_survive_cache_loss(
     lapdog_agent,
     self_hosted_server,
@@ -429,6 +430,7 @@ async def test_resolved_links_survive_cache_loss(
     receiver,
     loss,
     sdk_trace_id,
+    new_source,
 ):
     local = receiver == "local"
     intake = await aiohttp_client(make_otlp_http_app(lapdog_agent.app["agent"])) if local else self_hosted_server
@@ -451,11 +453,15 @@ async def test_resolved_links_survive_cache_loss(
     ]
     assert (await post(intake, batch(target))).status == 200
     now[0] = 100
-    assert (await post(intake, batch(source))).status == 200
+    if not new_source:
+        assert (await post(intake, batch(source))).status == 200
     await drain(lapdog_agent)
     stored = {item["span_id"]: item for item in await query(backend)}
     expected = stored["2"]["trace_id"]
-    assert stored["3"]["span_links"][0]["trace_id"] == expected
+    if new_source:
+        assert set(stored) == {"2"}
+    else:
+        assert stored["3"]["span_links"][0]["trace_id"] == expected
     restarted = None
     try:
         if loss == "reset":
