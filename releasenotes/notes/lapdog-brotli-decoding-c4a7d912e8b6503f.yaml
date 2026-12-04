@@ -1,0 +1,4 @@
+---
+fixes:
+  - |
+    Lapdog: fix Claude proxy failures for JSON and streaming responses compressed with Brotli.

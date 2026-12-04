@@ -79,6 +79,102 @@ async def test_claude_proxy_forwards_gzip_request_body_decompressed(agent, aioht
     assert seen["body"] == request_body
 
 
+@pytest.mark.parametrize(
+    "streaming,compressed_hex",
+    [
+        (
+            False,
+            "1bd700601c076eac789bc3452a1906e274d79fdf43fc4e91a2b6c860dab17687ac755864fa0688e56e6fafcf0f467fb75f90d58240"
+            "5b5b20907006e90d2f76b8b584ecf338290ade78e4ea9eb510f9370375e0bc7b2df704381076b9eb39d496b440363fd867370c1f"
+            "9428fed2b8c5e447f03cd2279b57d1f83bb02e7c246bdb77a437d1217c619f8a2a8d03",
+        ),
+        (
+            True,
+            "1ba902288cd463ad30dac9f7dbd657e2cfe06da922778e79e22d40fca79bc0c72714704cffbfc6d2ed6302df042aca38b00029db9"
+            "644513f7f23c28dd2e4a604fb0eec9abba5ba511063e41fa3029d4f9307637b0665efe35d27240047296513c9fb58d3b7e704759c"
+            "5fdc6a3e1fd2373c2d397a859b2ec1b712fa4be574e00197d5f3f85e1285703c957283ea86b07be5cd09112283f1aa5221b2d904"
+            "509e48c564f32ea949465723b910794ae05308c7d83ebb546408e097f1b73288de1bd3cd71163c31cec5a627d5e0198be1b3ddd3eb"
+            "5a64cc7d062102",
+        ),
+    ],
+    ids=["json", "sse"],
+)
+async def test_claude_proxy_decodes_brotli_response(agent, aiohttp_server, streaming, compressed_hex):
+    message = {
+        "id": "msg_brotli",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-test",
+        "content": [{"type": "text", "text": "Hello world"}],
+        "usage": {"input_tokens": 12, "output_tokens": 3},
+        "stop_reason": "end_turn",
+    }
+    events = [
+        (
+            "message_start",
+            {"message": {**message, "content": [], "usage": {"input_tokens": 12, "output_tokens": 0}}},
+        ),
+        ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "Hello "}}),
+        ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "world"}}),
+        ("content_block_stop", {"index": 0}),
+        ("message_delta", {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 3}}),
+        ("message_stop", {}),
+    ]
+    if streaming:
+        expected = "".join(f"event: {event}\ndata: {json.dumps(data)}\n\n" for event, data in events).encode()
+    else:
+        expected = json.dumps(message).encode()
+    # Fixed compressed bodies let this test expose a missing decoder without importing one.
+    compressed = bytes.fromhex(compressed_hex)
+    content_type = "text/event-stream" if streaming else "application/json"
+
+    async def handle(request):
+        assert request.headers["Accept-Encoding"] == "br"
+        response = web.StreamResponse(
+            headers={
+                "Content-Type": content_type,
+                "Content-Encoding": "br",
+                "Content-Length": str(len(compressed)),
+            }
+        )
+        await response.prepare(request)
+        for offset in range(0, len(compressed), 17):
+            await response.write(compressed[offset : offset + 17])
+        await response.write_eof()
+        return response
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/v1/messages", handle)
+    upstream = await aiohttp_server(upstream_app)
+    resp = await agent.post(
+        "/claude/proxy/v1/messages",
+        headers={"Accept-Encoding": "br", "X-DDAPM-Upstream": str(upstream.make_url("")).rstrip("/")},
+        json={"model": "claude-test", "stream": streaming, "messages": [{"role": "user", "content": "hello"}]},
+        auto_decompress=False,
+    )
+
+    assert resp.status == 200, await resp.text()
+    assert await resp.read() == expected
+    assert resp.headers["Content-Type"] == content_type
+    assert "Content-Encoding" not in resp.headers
+    if streaming:
+        assert "Content-Length" not in resp.headers
+    else:
+        assert resp.content_length == len(expected)
+
+    spans_resp = await agent.get("/claude/hooks/spans")
+    spans = (await spans_resp.json())["spans"]
+    assert len(spans) == 1
+    span = spans[0]
+    assert span["meta"]["span"]["kind"] == "llm"
+    assert span["metrics"]["input_tokens"] == 12
+    assert span["metrics"]["output_tokens"] == 3
+    assert span["metrics"]["total_tokens"] == 15
+    assert span["duration"] > 0
+    assert span["meta"]["output"]["messages"] == [{"role": "assistant", "content": "Hello world"}]
+
+
 def test_claude_auto_review_requires_explicit_allow_for_matching_tool():
     request = {"safeguards": [{"type": "dangerous_tool_use"}]}
     response = {
