@@ -145,8 +145,30 @@ def _kind_decisions(sources: Dict[str, SourceSpan], kept: Set[str], partial: boo
     return kinds
 
 
-def _links(source: SourceSpan, targets: Dict[Tuple[str, str], str]) -> List[Json]:
+def restore_links(spans: List[Json], lookup: Callable[[str, str], Optional[Json]]) -> None:
+    """Reuse stored resolutions only for links with the same original OTel target."""
+    for span in spans:
+        originals = span.get("_lapdog_otlp_links", [])
+        if not any(not link["resolved"] for link in originals):
+            continue
+        previous = lookup(span["trace_id"], span["span_id"])
+        if previous is None:
+            continue
+        known = {
+            (original["trace_id"], original["span_id"]): link["trace_id"]
+            for original, link in zip(previous.get("_lapdog_otlp_links", []), previous.get("span_links", []))
+            if original["resolved"]
+        }
+        for original, link in zip(originals, span.get("span_links", [])):
+            target = known.get((original["trace_id"], original["span_id"]))
+            if not original["resolved"] and target is not None:
+                link["trace_id"] = target
+                original["resolved"] = True
+
+
+def _links(source: SourceSpan, targets: Dict[Tuple[str, str], str]) -> Tuple[List[Json], List[Json]]:
     links = []
+    originals = []
     for raw in source.raw.get("links", []):
         try:
             trace_id = identifier(raw.get("trace_id", ""), 16)
@@ -162,7 +184,8 @@ def _links(source: SourceSpan, targets: Dict[Tuple[str, str], str]) -> List[Json
                 sanitized.setdefault(key.replace(".", "_"), text(values[key]))
             link["attributes"] = sanitized
         links.append(link)
-    return links
+        originals.append({"trace_id": trace_id, "span_id": span_id, "resolved": (trace_id, span_id) in targets})
+    return links, originals
 
 
 def _trace_id(sources: Dict[str, SourceSpan]) -> str:
@@ -204,9 +227,11 @@ def _convert_trace(
         source = sources[key]
         item = map_span(source, kinds[key], state.trace_id, parents[key] or sdk_parent, ml_app)
         item["_lapdog_otlp_parent_path"] = paths[key]
-        links = _links(source, targets)
+        links, originals = _links(source, targets)
         if links:
             item["span_links"] = links
+            item["_lapdog_otlp_links"] = originals
+            restore_links([item], lambda trace_id, span_id: state.emitted.get(span_id))
         output[key] = item
     if not sdk_parent:
         for key in ordered:
@@ -302,19 +327,35 @@ class OTLPConverter:
     def _discard(self, key: _TraceKey) -> None:
         self.estimated_bytes -= self._traces.pop(key).size
 
-    def remember_stored_parents(self, spans: List[Json], session_token: Optional[str] = None) -> None:
-        """Retain parent links confirmed by storage for later revisions and retries."""
+    def remember_stored_context(self, spans: List[Json], session_token: Optional[str] = None) -> None:
+        """Retain stored parent paths and resolved links for later revisions and retries."""
         for span in spans:
             state = self._traces.get((session_token, span["apm_trace_id"]))
+            if state is None:
+                continue
+            emitted = state.emitted[span["span_id"]]
+            old_link_size = estimate_size(emitted)
+            for key in ("span_links", "_lapdog_otlp_links"):
+                if key in span:
+                    emitted[key] = copy.deepcopy(span[key])
+            link_size = estimate_size(emitted) - old_link_size
+            state.size += link_size
+            self.estimated_bytes += link_size
             parent = span["parent_id"]
-            if state is None or parent == "undefined":
+            if parent == "undefined":
                 continue
             missing = state.sources[span["span_id"]].parent_id
-            while missing in state.sources and missing not in state.emitted:
+            while (
+                missing in state.sources
+                and missing not in state.emitted
+                and str(state.sources[missing].attrs.get("_dd.llmobs.submitted", "")) != "1"
+            ):
                 missing = state.sources[missing].parent_id
             if not missing or missing in state.sources:
                 continue
             path = span["_lapdog_otlp_parent_path"]
+            if not path or path[-1] != parent:
+                continue
             old_size = estimate_size(state.stored_parents) + estimate_size(state.emitted[span["span_id"]])
             state.emitted[span["span_id"]]["parent_id"] = parent
             state.emitted[span["span_id"]]["_lapdog_otlp_parent_path"] = list(path)

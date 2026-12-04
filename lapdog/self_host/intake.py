@@ -75,9 +75,9 @@ class IntakeAPI:
             spans = [prepare_span(span) for span in result.spans + result.updates]
             try:
                 if spans:
-                    await self.store.restore_otlp_parents(spans, result.unresolved_parents)
+                    await self.store.restore_otlp_context(spans, result.unresolved_parents)
                     await self.store.insert_spans(spans)
-                    staged.remember_stored_parents(spans)
+                    staged.remember_stored_context(spans)
             except ClickHouseError as error:
                 log.error("Failed to store %d OTLP spans: %s", len(spans), error)
                 return traces_response(request.content_type, status=503, error_message="failed to store spans")

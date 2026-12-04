@@ -220,7 +220,9 @@ async def test_cost_aliases_overrides_and_repricing(otlp, lapdog_agent, monkeypa
     assert (await query(lapdog_agent))[0]["metrics"]["estimated_total_cost"] == 1000
 
 
-async def test_intake_distinguishes_sdk_ownership_from_submission(otlp, lapdog_agent):
+async def test_intake_distinguishes_sdk_ownership_from_submission(otlp, lapdog_agent, self_hosted_server):
+    forwarding = lapdog_agent.app["lapdog_forwarding"]
+    forwarding.configure_self_hosted(str(self_hosted_server.make_url("")).rstrip("/"), False)
     await send(
         otlp,
         span(attributes={"http.request.method": "GET"}),
@@ -233,12 +235,16 @@ async def test_intake_distinguishes_sdk_ownership_from_submission(otlp, lapdog_a
                 "gen_ai.input.messages": '[{"role":123,"content":"hello"}]',
             },
         ),
+        span(4, parent=9, attributes={"http.request.method": "GET", "_dd.llmobs.submitted": "1"}),
+        span(5, parent=4),
     )
-    stored = await query(lapdog_agent)
-    assert len(stored) == 1
-    assert stored[0]["span_id"] == "3"
-    assert stored[0]["kind"] == "llm"
-    assert stored[0]["meta"]["input"]["messages"] == [{"role": "user", "content": "hello"}]
+    await drain(lapdog_agent)
+    for client in (lapdog_agent, self_hosted_server):
+        stored = {item["span_id"]: item for item in await query(client)}
+        assert set(stored) == {"3", "5"}
+        assert stored["3"]["kind"] == "llm"
+        assert stored["3"]["meta"]["input"]["messages"] == [{"role": "user", "content": "hello"}]
+        assert stored["5"]["parent_id"] == "4"
 
 
 async def test_error_details_reach_ui_queries(otlp, lapdog_agent):

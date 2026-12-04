@@ -12,6 +12,7 @@ from ..forwarding import Forwarding
 from ..llmobs_event_platform import InMemorySpanBackend
 from ._model import Json
 from .converter import OTLPConverter
+from .converter import restore_links
 from .converter import restore_parents
 from .spans import prepare_span
 
@@ -34,8 +35,9 @@ class OTLPIntake:
         spans = [prepare_span(span) for span in result.spans + result.updates]
         replays = [prepare_span(span) for span in result.replays]
         restore_parents(spans + replays, result.unresolved_parents, lookup)
+        restore_links(spans + replays, lookup)
         self.memory.store_converted_spans(request, spans + replays)
-        self.converter.remember_stored_parents(spans + replays, session_token=token)
+        self.converter.remember_stored_context(spans + replays, session_token=token)
         self.forwarding.forward_application_spans(spans)
 
     def reset_session(self, token: Optional[str]) -> None:

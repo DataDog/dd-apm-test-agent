@@ -22,6 +22,7 @@ from lapdog.self_host.app import make_server_app
 from lapdog.self_host.clickhouse import ClickHouseClient
 from lapdog.self_host.clickhouse import ClickHouseError
 
+from .test_lapdog_otel_intake import drain
 from .test_lapdog_otel_intake import query
 from .test_lapdog_otel_mapping import CHAT
 from .test_lapdog_otel_mapping import attrs
@@ -291,14 +292,16 @@ async def test_intake_distinguishes_sdk_ownership_from_submission(self_hosted_se
                     "gen_ai.input.messages": '[{"role":123,"content":"hello"}]',
                 },
             ),
+            current_span(4, parent=9, attributes={"http.request.method": "GET", "_dd.llmobs.submitted": "1"}),
+            current_span(5, parent=4),
         ),
     )
     assert response.status == 200
-    stored = await query(self_hosted_server)
-    assert len(stored) == 1
-    assert stored[0]["span_id"] == "3"
-    assert stored[0]["kind"] == "llm"
-    assert stored[0]["meta"]["input"]["messages"] == [{"role": "user", "content": "hello"}]
+    stored = {item["span_id"]: item for item in await query(self_hosted_server)}
+    assert set(stored) == {"3", "5"}
+    assert stored["3"]["kind"] == "llm"
+    assert stored["3"]["meta"]["input"]["messages"] == [{"role": "user", "content": "hello"}]
+    assert stored["5"]["parent_id"] == "4"
 
 
 @pytest.mark.parametrize("receiver", ["local", "self-hosted"])
@@ -377,6 +380,121 @@ async def test_links_use_converted_trace_ids(
     ]
     if sdk_trace_id is not None:
         assert stored["2"]["trace_id"] == sdk_trace_id
+
+
+@pytest.mark.parametrize("receiver", ["local", "self-hosted"])
+@pytest.mark.parametrize("raw_parent", [0, 9])
+async def test_sdk_parent_hints_survive_retries(lapdog_agent, self_hosted_server, aiohttp_client, receiver, raw_parent):
+    intake = (
+        await aiohttp_client(make_otlp_http_app(lapdog_agent.app["agent"]))
+        if receiver == "local"
+        else self_hosted_server
+    )
+    backend = lapdog_agent if receiver == "local" else self_hosted_server
+    trace_id = "11223344556677889900aabbccddeeff"
+    native_parent = {
+        "trace_id": trace_id,
+        "span_id": "2",
+        "parent_id": "undefined",
+        "name": "SDK workflow",
+        "start_ns": time.time_ns(),
+        "duration": 1000,
+        "meta": {"span": {"kind": "workflow"}},
+        "metrics": {},
+    }
+    assert (await backend.post("/evp_proxy/v2/api/v2/llmobs", json={"spans": [native_parent]})).status == 200
+    child = current_span(
+        3, parent=raw_parent, attributes={**CHAT, "llmobs_trace_id": trace_id, "llmobs_parent_id": "2"}
+    )
+    for _ in range(3):
+        assert (await post(intake, batch(child))).status == 200
+        stored = {item["span_id"]: item for item in await query(backend)}
+        assert stored["3"]["parent_id"] == "2"
+        assert stored["3"]["trace_id"] == trace_id
+    child["attributes"] = attrs({**CHAT, "llmobs_trace_id": trace_id, "llmobs_parent_id": "4"})
+    assert (await post(intake, batch(child))).status == 200
+    stored = {item["span_id"]: item for item in await query(backend)}
+    assert stored["3"]["parent_id"] == "4"
+
+
+@pytest.mark.parametrize("receiver", ["local", "self-hosted"])
+@pytest.mark.parametrize("loss", ["target-expiry", "all-expiry", "reset"])
+@pytest.mark.parametrize("sdk_trace_id", [None, "11223344556677889900aabbccddeeff"])
+async def test_resolved_links_survive_cache_loss(
+    lapdog_agent,
+    self_hosted_server,
+    self_hosted_server_config,
+    clickhouse_process,
+    aiohttp_client,
+    receiver,
+    loss,
+    sdk_trace_id,
+):
+    local = receiver == "local"
+    intake = await aiohttp_client(make_otlp_http_app(lapdog_agent.app["agent"])) if local else self_hosted_server
+    backend = lapdog_agent if local else self_hosted_server
+    if local:
+        lapdog_agent.app["lapdog_forwarding"].configure_self_hosted(
+            str(self_hosted_server.make_url("")).rstrip("/"), False
+        )
+    converter = (
+        lapdog_agent.app["lapdog_otlp_intake"].converter if local else self_hosted_server.app[INTAKE_KEY].otlp_converter
+    )
+    now = [0.0]
+    converter.clock = lambda: now[0]
+    target = current_span(2, attributes={**CHAT, **({"llmobs_trace_id": sdk_trace_id} if sdk_trace_id else {})})
+    target["trace_id"] = span(trace="ffffffffffffffff1122334455667788")["trace_id"]
+    source = current_span(3)
+    source["links"] = [
+        {"trace_id": target["trace_id"], "span_id": target["span_id"], "attributes": attrs({"label": "old"})},
+        {"trace_id": span(trace="88888888888888881122334455667788")["trace_id"], "span_id": span(9)["span_id"]},
+    ]
+    assert (await post(intake, batch(target))).status == 200
+    now[0] = 100
+    assert (await post(intake, batch(source))).status == 200
+    await drain(lapdog_agent)
+    stored = {item["span_id"]: item for item in await query(backend)}
+    expected = stored["2"]["trace_id"]
+    assert stored["3"]["span_links"][0]["trace_id"] == expected
+    restarted = None
+    try:
+        if loss == "reset":
+            if local:
+                converter.clear()
+            else:
+                await self_hosted_server.close()
+                database = ClickHouseClient(clickhouse_process.url, password=clickhouse_process.password)
+                restarted = await aiohttp_client(
+                    make_server_app(self_hosted_server_config, database, enforce_interval=0)
+                )
+                intake = backend = restarted
+        else:
+            now[0] = 301 if loss == "target-expiry" else 401
+        source["links"][0]["attributes"] = attrs({"label": "new"})
+        for _ in range(2):
+            assert (await post(intake, batch(source))).status == 200
+            await drain(lapdog_agent)
+            stored = {item["span_id"]: item for item in await query(backend)}
+            assert len(stored) == 2
+            assert stored["3"]["span_links"] == [
+                {"trace_id": expected, "span_id": "2", "attributes": {"label": "new"}},
+                {"trace_id": "88888888888888881122334455667788", "span_id": "9"},
+            ]
+            if local:
+                memory = lapdog_agent.app["llmobs_event_platform_api"].get_llmobs_spans()
+                assert (
+                    next(item for item in memory if item["span_id"] == "3")["span_links"] == stored["3"]["span_links"]
+                )
+        # A changed original target must not inherit a previously resolved ID.
+        source["links"].reverse()
+        source["links"][1]["trace_id"] = span(trace="77777777777777771122334455667788")["trace_id"]
+        assert (await post(intake, batch(source))).status == 200
+        await drain(lapdog_agent)
+        stored = {item["span_id"]: item for item in await query(backend)}
+        assert stored["3"]["span_links"][1]["trace_id"] == "77777777777777771122334455667788"
+    finally:
+        if restarted is not None:
+            await restarted.close()
 
 
 @pytest.mark.parametrize("after_insert", [False, True])

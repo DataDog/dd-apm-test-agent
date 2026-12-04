@@ -40,6 +40,7 @@ from ..llmobs_event_platform import _scalar_response_columns
 from ..llmobs_event_platform import children_ids_by_trace
 from ..llmobs_event_platform import merge_priced_span_update
 from ..model_pricing import estimate_span_cost
+from ..otel.converter import restore_links
 from ..otel.converter import restore_parents
 from .clickhouse import ClickHouseClient
 from .clickhouse import quote
@@ -97,22 +98,28 @@ class ClickHouseSpanBackend:
         await self.client.insert(self.table, [span_to_row(span, next_version()) for span in spans])
         return len(spans)
 
-    async def restore_otlp_parents(self, spans: List[Dict[str, Any]], candidates: Dict[Tuple[str, str], str]) -> None:
-        """Keep parents confirmed in storage when the OTLP converter has lost their source spans."""
-        if not candidates:
-            return
+    async def restore_otlp_context(self, spans: List[Dict[str, Any]], candidates: Dict[Tuple[str, str], str]) -> None:
+        """Recover parent paths and link identities from retained spans after converter state loss."""
         keys = set(candidates) | {(trace_id, parent) for (trace_id, _), parent in candidates.items()}
-        stored = await self._otlp_parent_context(keys)
+        keys.update(
+            (span["trace_id"], span["span_id"])
+            for span in spans
+            if any(not link["resolved"] for link in span.get("_lapdog_otlp_links", []))
+        )
+        if not keys:
+            return
+        stored = await self._otlp_span_context(keys)
         parents = {
             (span["trace_id"], span["parent_id"])
-            for span in stored.values()
-            if span.get("parent_id") not in (None, "", "undefined")
+            for identity, span in stored.items()
+            if identity in candidates and span.get("parent_id") not in (None, "", "undefined")
         }
         if parents - stored.keys():
-            stored.update(await self._otlp_parent_context(parents - stored.keys()))
+            stored.update(await self._otlp_span_context(parents - stored.keys()))
         restore_parents(spans, candidates, lambda trace_id, span_id: stored.get((trace_id, span_id)))
+        restore_links(spans, lambda trace_id, span_id: stored.get((trace_id, span_id)))
 
-    async def _otlp_parent_context(self, keys: Set[Tuple[str, str]]) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    async def _otlp_span_context(self, keys: Set[Tuple[str, str]]) -> Dict[Tuple[str, str], Dict[str, Any]]:
         identities = ", ".join(f"({quote(trace_id)}, {quote(span_id)})" for trace_id, span_id in keys)
         rows = await self.client.query(
             f"SELECT span_json FROM {self.table} FINAL WHERE (trace_id, span_id) IN ({identities})"
