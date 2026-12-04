@@ -18,7 +18,6 @@ import msgpack
 from typing_extensions import NotRequired
 from typing_extensions import TypedDict
 
-
 SpanId = int
 TraceId = int
 
@@ -1110,9 +1109,10 @@ def _convert_v1_span_event_attributes(attr: Any, string_table: List[str]) -> Dic
                 raise NotImplementedError("Structured bytes values are not supported in span event attributes.")
             attributes[key] = {"type": 0, "string_value": decoded}
         elif value_type == V1AnyValueKeys.KEY_VALUE_LIST:
+            # Sort keys so the string (and thus snapshots) doesn't depend on the encoder's key order
             attributes[key] = {
                 "type": 0,
-                "string_value": json.dumps(_convert_v1_any_value(value_type, value, string_table)),
+                "string_value": json.dumps(_convert_v1_any_value(value_type, value, string_table), sort_keys=True),
             }
         else:
             raise TypeError("Unknown attribute value type %r." % value_type)
@@ -1143,9 +1143,13 @@ def _convert_v1_array_value(value: Any, string_table: List[str]) -> Dict[str, Li
         v4_item = _convert_v1_scalar_any_value(item_type, item_value, string_table)
         if v4_item is None:
             # v0.4 array items can only be scalars, but other v1 encoders (e.g. libdatadog) can emit
-            # bytes, nested arrays and key-value lists. Expose them as string values (base64 / JSON).
+            # bytes, nested arrays and key-value lists. Expose them as string values (base64 / JSON),
+            # with sorted keys so the string doesn't depend on the encoder's key order.
             converted = _convert_v1_any_value(item_type, item_value, string_table)
-            v4_item = {"type": 0, "string_value": converted if isinstance(converted, str) else json.dumps(converted)}
+            v4_item = {
+                "type": 0,
+                "string_value": converted if isinstance(converted, str) else json.dumps(converted, sort_keys=True),
+            }
         values.append(v4_item)
     return {"values": values}
 
