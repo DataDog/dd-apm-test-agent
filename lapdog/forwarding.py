@@ -40,6 +40,7 @@ from ddapm_test_agent.llmobs_trace import decode_llmobs_payload
 from .paths import FORWARDING_CONFIG_FILE
 from .utils import write_json_atomic
 
+
 log = logging.getLogger(__name__)
 
 _WINDOW_SECONDS = 3600
@@ -186,6 +187,7 @@ class Forwarding:
         # Span posts still in flight; an update waits for them so it never reaches the server before its span.
         self._span_posts: Set["asyncio.Future[None]"] = set()
         self._health_task: Optional["asyncio.Task[None]"] = None
+        self._application_post: Optional["asyncio.Future[None]"] = None
         self._last_health_check = 0.0
         self._health_checking = False
         # Made on first use: before Python 3.10 a lock binds to the loop it's created on,
@@ -289,11 +291,41 @@ class Forwarding:
             body = msgpack.packb({"_dd.stage": "raw", "event_type": "span", "spans": chunk}, use_bin_type=True)
             self._spawn_post(_SPANS_PATH, body, "application/msgpack")
 
+    def forward_application_spans(self, spans: List[Dict[str, Any]]) -> None:
+        """Send complete converted spans in export order."""
+        if not (self.self_hosted and self._session is not None and spans):
+            return
+        # Encode now: later local queries can add derived fields to these spans.
+        posts = []
+        for start in range(0, len(spans), _MAX_SPANS_PER_REQUEST):
+            posts.append(
+                (
+                    _SPANS_PATH,
+                    msgpack.packb({"spans": spans[start : start + _MAX_SPANS_PER_REQUEST]}, use_bin_type=True),
+                )
+            )
+        self._application_post = self._spawn(
+            self._post_application_after(self._application_post, self.self_hosted, posts)
+        )
+
+    async def _post_application_after(
+        self, earlier: Optional["asyncio.Future[None]"], server: str, posts: List[Tuple[str, bytes]]
+    ) -> None:
+        if earlier is not None:
+            await earlier
+        # Do not send queued exports to a different destination after a settings change.
+        if self.self_hosted != server:
+            return
+        for path, body in posts:
+            await self._post_self_hosted(path, body, "application/msgpack")
+
     async def _post_self_hosted(self, path: str, body: bytes, content_type: str) -> None:
         server, session = self.self_hosted, self._session
         if not server or session is None:
             return
         keys = payload_span_keys(body, content_type)
+        # Keep confirmed remote identities during replacements, including failures.
+        # Otherwise searches would include both the old remote and new local span.
         spans = len(keys)
         # ``body`` arrives decompressed; send it compressed with a matching header.
         headers = {"Content-Type": content_type, "Content-Encoding": "gzip"}

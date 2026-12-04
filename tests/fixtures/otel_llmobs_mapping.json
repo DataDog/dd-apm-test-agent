@@ -1,0 +1,30 @@
+{
+  "cases": [
+    {
+      "name": "genai-current",
+      "attributes": {"gen_ai.operation.name":"chat","gen_ai.provider.name":"openai","gen_ai.request.model":"requested","gen_ai.response.model":"served","gen_ai.usage.input_tokens":7,"gen_ai.usage.output_tokens":3,"gen_ai.input.messages":"[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"hello\"}]}]","gen_ai.output.messages":"[{\"role\":\"assistant\",\"content\":\"answer\"}]","gen_ai.request.temperature":0},
+      "expected": {"meta":{"span":{"kind":"llm"},"model_provider":"openai","model_name":"served","metadata":{"temperature":0},"input":{"messages":[{"role":"user","content":"hello"}]},"output":{"messages":[{"role":"assistant","content":"answer"}]}},"metrics":{"input_tokens":7,"output_tokens":3}}
+    },
+    {
+      "name":"openinference-indexed",
+      "attributes":{"openinference.span.kind":"LLM","llm.model_name":"model","llm.provider":"openai","llm.input_messages.0.message.role":"user","llm.input_messages.0.message.content":"hello","llm.output_messages.0.message.role":"assistant","llm.output_messages.0.message.content":"answer","llm.token_count.prompt":7,"llm.token_count.completion":3},
+      "expected":{"meta":{"span":{"kind":"llm"},"model_provider":"openai","model_name":"model","input":{"messages":[{"role":"user","content":"hello"}]},"output":{"messages":[{"role":"assistant","content":"answer"}]}},"metrics":{"prompt_tokens":7,"completion_tokens":3}}
+    },
+    {
+      "name":"langfuse",
+      "attributes":{"langfuse.observation.type":"generation","langfuse.observation.model.name":"model","langfuse.observation.metadata.ls_provider":"openai","langfuse.observation.input":"[{\"role\":\"user\",\"content\":\"hello\"}]","langfuse.observation.output":"[{\"role\":\"assistant\",\"content\":\"answer\"}]","langfuse.observation.usage_details":"{\"input\":7,\"output\":3}","langfuse.session.id":"session"},
+      "expected":{"session_id":"session","meta":{"span":{"kind":"llm"},"model_provider":"openai","input":{"messages":[{"role":"user","content":"hello"}]},"output":{"messages":[{"role":"assistant","content":"answer"}]}},"metrics":{"input_tokens":7,"output_tokens":3}}
+    },
+    {
+      "name":"genai-provider-scope",
+      "scope":"com.example.sdk",
+      "attributes":{"gen_ai.operation.name":"chat","gen_ai.provider.name":"anthropic","gen_ai.request.model":"claude","gen_ai.usage.input_tokens":7,"gen_ai.usage.output_tokens":3},
+      "expected":{"meta":{"span":{"kind":"llm"},"model_provider":"anthropic","model_name":"claude"},"metrics":{"input_tokens":7,"output_tokens":3}}
+    },
+    {
+      "name":"openinference-embedding",
+      "attributes":{"openinference.span.kind":"EMBEDDING","embedding.model_name":"model","embedding.embeddings.1.embedding.text":"second","embedding.embeddings.0.embedding.text":"first"},
+      "expected":{"meta":{"span":{"kind":"embedding"},"model_name":"model","model_provider":"unknown","input":{"documents":[{"text":"first"},{"text":"second"}]},"output":{"value":"[2 embedding(s) returned]"}}}
+    }
+  ]
+}

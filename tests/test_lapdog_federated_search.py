@@ -4,8 +4,19 @@ import asyncio
 import json
 import time
 
+from aiohttp import ClientSession
+from aiohttp import web
 import msgpack
 import pytest
+
+from ddapm_test_agent.agent import make_otlp_http_app
+
+from .test_lapdog_otel_intake import drain
+from .test_lapdog_otel_intake import query
+from .test_lapdog_otel_intake import send
+from .test_lapdog_otel_mapping import CHAT
+from .test_self_host_otlp import current_span
+
 
 LIST = "/api/unstable/llm-obs-query-rewriter/list?type=llmobs"
 
@@ -326,7 +337,7 @@ async def test_list_accepts_an_inclusive_from_cursor(federated):
     assert _ids(again) == ["local-2", "fwd-1", "local-1"]
 
 
-async def test_paging_keeps_repeated_copies_of_a_span(lapdog_agent, self_hosted_server):
+async def test_paging_counts_retried_spans_once(lapdog_agent, self_hosted_server):
     now = time.time_ns()
     for _ in range(3):
         await _post_to_laptop(lapdog_agent, _span("dup", now - 3_000))
@@ -338,12 +349,12 @@ async def test_paging_keeps_repeated_copies_of_a_span(lapdog_agent, self_hosted_
     seen = []
     paging = None
     for _ in range(10):
-        response = await _list(lapdog_agent, limit=2, **({"paging": paging} if paging else {}))
+        response = await _list(lapdog_agent, limit=1, **({"paging": paging} if paging else {}))
         seen += _ids(response)
         paging = response["result"].get("paging")
         if not paging:
             break
-    assert seen == ["new", "dup", "dup", "dup"]
+    assert seen == ["new", "dup"]
 
 
 async def test_facets_and_grouped_scalars_complete_values_cut_off_on_one_side(federated, self_hosted_server):
@@ -376,8 +387,9 @@ async def test_inclusive_paging_reopens_a_used_up_side(federated):
     assert _ids(again) == ["local-2", "mate-1", "fwd-2"]
 
 
-async def test_inclusive_paging_keeps_repeated_copies(lapdog_agent, self_hosted_server):
+async def test_inclusive_paging_counts_retried_spans_once(lapdog_agent, self_hosted_server):
     now = time.time_ns()
+    await _post_to_laptop(lapdog_agent, _span("old", now - 4_000))
     for _ in range(3):
         await _post_to_laptop(lapdog_agent, _span("dup", now - 3_000))
     url = str(self_hosted_server.make_url("")).rstrip("/")
@@ -387,7 +399,7 @@ async def test_inclusive_paging_keeps_repeated_copies(lapdog_agent, self_hosted_
     first = await _list(lapdog_agent, limit=2)
     assert _ids(first) == ["new", "dup"]
     again = await _list(lapdog_agent, limit=3, paging={"from": first["result"]["paging"]["after"]})
-    assert _ids(again) == ["dup", "dup", "dup"]
+    assert _ids(again) == ["dup", "old"]
 
 
 def test_scalar_helpers_count_metric_values_rank_by_first_query_and_filter_attributes():
@@ -425,7 +437,7 @@ def test_scalar_helpers_count_metric_values_rank_by_first_query_and_filter_attri
     assert _groups_query("", "env", ["prod"]) == '(@env:"prod")'
 
 
-async def test_inclusive_paging_keeps_repeated_copies_when_memory_runs_out(lapdog_agent, self_hosted_server):
+async def test_inclusive_paging_counts_retries_once_when_memory_runs_out(lapdog_agent, self_hosted_server):
     now = time.time_ns()
     for _ in range(3):
         await _post_to_laptop(lapdog_agent, _span("dup", now - 3_000))
@@ -434,8 +446,8 @@ async def test_inclusive_paging_keeps_repeated_copies_when_memory_runs_out(lapdo
     await _post_to_laptop(lapdog_agent, _span("r1", now - 2_000), _span("r2", now - 1_000))
     await _server_has(self_hosted_server, 2)
     asc = {"time": {"order": "asc"}}
-    first = await _list(lapdog_agent, limit=3, sort=asc)
-    assert _ids(first) == ["dup", "dup", "dup"]
+    first = await _list(lapdog_agent, limit=1, sort=asc)
+    assert _ids(first) == ["dup"]
     again = await _list(lapdog_agent, limit=3, sort=asc, paging={"from": first["result"]["paging"]["after"]})
     assert _ids(again) == ["dup", "r1", "r2"]
 
@@ -474,3 +486,74 @@ def test_aggregate_lists_merge_in_the_requested_order():
     _merge_aggregate_values(merged, [{"by": {}, "metrics": {"rows": [["b", "50"]]}}], plan, True)
     (value,) = merged.values()
     assert _public_aggregate_value(value, plan)["metrics"]["rows"] == [["a"], ["b"]]
+
+
+async def test_failed_replacement_does_not_duplicate_federated_reads(
+    lapdog_agent,
+    self_hosted_server,
+    aiohttp_client,
+):
+    otlp = await aiohttp_client(make_otlp_http_app(lapdog_agent.app["agent"]))
+    state = {"fail_replacements": False, "posts": []}
+    async with ClientSession() as upstream:
+
+        async def proxy(request):
+            if request.method == "POST" and request.path == "/evp_proxy/v2/api/v2/llmobs":
+                if state["fail_replacements"]:
+                    state["posts"].append(503)
+                    return web.json_response({"error": "injected replacement failure"}, status=503)
+                state["posts"].append(200)
+            body = await request.read()
+            headers = {"Content-Type": request.content_type} if body else {}
+            async with upstream.request(
+                request.method,
+                str(self_hosted_server.make_url(request.path_qs)),
+                data=body,
+                headers=headers,
+            ) as response:
+                return web.Response(
+                    body=await response.read(), status=response.status, content_type=response.content_type
+                )
+
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", proxy)
+        fault_proxy = await aiohttp_client(app)
+        response = await lapdog_agent.post(
+            "/lapdog/forwarding",
+            json={
+                "self_hosted": str(fault_proxy.make_url("")).rstrip("/"),
+            },
+        )
+        assert response.status == 200, await response.text()
+        await send(otlp, current_span(attributes={**CHAT, "gen_ai.usage.input_tokens": 7}))
+        await drain(lapdog_agent)
+        assert len(await query(lapdog_agent)) == len(await query(self_hosted_server)) == 1
+        state["fail_replacements"] = True
+        await send(otlp, current_span(attributes={**CHAT, "gen_ai.usage.input_tokens": 11}))
+        await drain(lapdog_agent)
+        assert state["posts"] == [200, 503]
+        remote = await query(self_hosted_server)
+        assert remote[0]["metrics"]["input_tokens"] == 7
+        stored = await query(lapdog_agent)
+        response = await lapdog_agent.post(
+            "/api/v1/logs-analytics/aggregate?type=llmobs",
+            json={
+                "aggregate": {
+                    "search": {"query": ""},
+                    "compute": [
+                        {"total": {"aggregation": "count", "output": "count"}},
+                        {"total": {"aggregation": "sum", "metric": "@metrics.input_tokens", "output": "tokens"}},
+                    ],
+                },
+            },
+        )
+        assert response.status == 200, await response.text()
+        aggregate = (await response.json())["result"]["values"]
+        # Until the replacement succeeds, read the last confirmed remote version.
+        assert len(stored) == 1 and stored[0]["metrics"]["input_tokens"] == 7
+        assert aggregate[0]["metrics"] == {"count": 1, "tokens": 7}
+        state["fail_replacements"] = False
+        await send(otlp, current_span(attributes={**CHAT, "gen_ai.usage.input_tokens": 11}))
+        await drain(lapdog_agent)
+        stored = await query(lapdog_agent)
+        assert len(stored) == 1 and stored[0]["metrics"]["input_tokens"] == 11

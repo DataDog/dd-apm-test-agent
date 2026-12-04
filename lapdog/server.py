@@ -2,6 +2,8 @@
 
 import gzip
 from typing import Any
+from typing import Awaitable
+from typing import Callable
 from typing import List
 from typing import Optional
 
@@ -20,6 +22,7 @@ from .federated_search import FederatedSearch
 from .forwarding import Forwarding
 from .forwarding import load_forwarding_config
 from .llmobs_event_platform import LLMObsEventPlatformAPI
+from .otel.intake import OTLPIntake
 from .pi_hooks import PiHooksAPI
 from .span_store import max_memory_from_env
 from .span_store import request_budget
@@ -86,6 +89,32 @@ def extend_app(app: web.Application) -> web.Application:
         for span in llmobs_event_platform_api._memory.get_llmobs_spans()
     )
     agent.llmobs_payload_listener = forwarding.on_llmobs_payload
+    otlp_intake = OTLPIntake(llmobs_event_platform_api._memory, forwarding)
+    agent.otlp_trace_listener = otlp_intake.ingest
+    app["lapdog_otlp_intake"] = otlp_intake
+
+    async def reset_otlp_session(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        clearing = request.match_info.handler == agent.handle_session_clear
+        previous_requests = list(agent._requests) if clearing else []
+        response = await handler(request)
+        if request.match_info.handler == agent.handle_session_start and response.status < 300:
+            otlp_intake.reset_session(request.get("session_token"))
+            otlp_intake.reset_session(None)
+        if clearing and response.status < 300:
+            retained = {id(req) for req in agent._requests}
+            llmobs_event_platform_api.forget_requests([req for req in previous_requests if id(req) not in retained])
+            token = request.get("session_token")
+            if token is None:
+                otlp_intake.converter.clear()
+            else:
+                otlp_intake.reset_session(token)
+                otlp_intake.reset_session(None)
+        return response
+
+    app.middlewares.append(web.middleware(reset_otlp_session))
+    agent.otlp_http_middlewares.append(web.middleware(reset_otlp_session))
     claude_hooks_api.forwarding = forwarding
     app["lapdog_forwarding"] = forwarding
     app["info_extra"] = forwarding.info
@@ -96,6 +125,7 @@ def extend_app(app: web.Application) -> web.Application:
     app.add_routes(FederatedSearch(llmobs_event_platform_api, forwarding).get_routes())
 
     async def cleanup_proxies(cleanup_app: web.Application) -> None:
+        otlp_intake.converter.clear()
         await claude_proxy_api.close()
         await codex_proxy_api.close()
 

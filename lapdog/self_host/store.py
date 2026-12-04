@@ -21,6 +21,7 @@ from typing import Dict
 from typing import List
 from typing import Optional
 from typing import Sequence
+from typing import Set
 from typing import Tuple
 
 from ..llmobs_event_platform import AggregateRequest
@@ -39,6 +40,9 @@ from ..llmobs_event_platform import _scalar_response_columns
 from ..llmobs_event_platform import children_ids_by_trace
 from ..llmobs_event_platform import merge_priced_span_update
 from ..model_pricing import estimate_span_cost
+from ..otel.converter import restore_links
+from ..otel.converter import restore_parents
+from ..otel.converter import unresolved_link_targets
 from .clickhouse import ClickHouseClient
 from .clickhouse import quote
 from .clickhouse import quote_identifier
@@ -48,6 +52,7 @@ from .sql import TRACE_ALIAS
 from .sql import compile_query
 from .sql import group_key
 from .sql import resolve_field
+
 
 log = logging.getLogger(__name__)
 
@@ -93,6 +98,49 @@ class ClickHouseSpanBackend:
             _price_new_span(span)
         await self.client.insert(self.table, [span_to_row(span, next_version()) for span in spans])
         return len(spans)
+
+    async def restore_otlp_context(self, spans: List[Dict[str, Any]], candidates: Dict[Tuple[str, str], str]) -> None:
+        """Recover parent paths and link identities from retained spans after converter state loss."""
+        keys = set(candidates) | {(trace_id, parent) for (trace_id, _), parent in candidates.items()}
+        keys.update(
+            (span["trace_id"], span["span_id"])
+            for span in spans
+            if any(not link["resolved"] for link in span.get("_lapdog_otlp_links", []))
+        )
+        if not keys:
+            return
+        stored = await self._otlp_span_context(keys)
+        parents = {
+            (span["trace_id"], span["parent_id"])
+            for identity, span in stored.items()
+            if identity in candidates and span.get("parent_id") not in (None, "", "undefined")
+        }
+        if parents - stored.keys():
+            stored.update(await self._otlp_span_context(parents - stored.keys()))
+        restore_parents(spans, candidates, lambda trace_id, span_id: stored.get((trace_id, span_id)))
+        targets = await self._otlp_link_targets(unresolved_link_targets(spans))
+        restore_links(spans, lambda trace_id, span_id: stored.get((trace_id, span_id)), targets)
+
+    async def _otlp_link_targets(self, keys: Set[Tuple[str, str]]) -> Dict[Tuple[str, str], str]:
+        if not keys:
+            return {}
+        identities = ", ".join(f"({quote(trace_id)}, {quote(span_id)})" for trace_id, span_id in sorted(keys))
+        span_ids = _in_list(sorted({span_id for _, span_id in keys}))
+        original = "JSONExtractString(span_json, 'apm_trace_id')"
+        rows = await self.client.query(
+            f"SELECT {original} AS original_trace_id, span_id, trace_id FROM {self.table} FINAL "
+            f"WHERE span_id IN {span_ids} AND ({original}, span_id) IN ({identities}) "
+            "ORDER BY version DESC LIMIT 1 BY original_trace_id, span_id"
+        )
+        return {(row["original_trace_id"], row["span_id"]): row["trace_id"] for row in rows}
+
+    async def _otlp_span_context(self, keys: Set[Tuple[str, str]]) -> Dict[Tuple[str, str], Dict[str, Any]]:
+        identities = ", ".join(f"({quote(trace_id)}, {quote(span_id)})" for trace_id, span_id in keys)
+        rows = await self.client.query(
+            f"SELECT span_json FROM {self.table} FINAL WHERE (trace_id, span_id) IN ({identities})"
+        )
+        spans = [json.loads(row["span_json"]) for row in rows]
+        return {(span["trace_id"], span["span_id"]): span for span in spans}
 
     async def update_spans(self, updates: List[Dict[str, Any]]) -> int:
         """Merge partial updates into stored spans (matched by span_id); unknown span_ids are dropped."""

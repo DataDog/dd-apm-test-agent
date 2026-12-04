@@ -33,6 +33,7 @@ from .model_pricing import COST_METRIC_KEYS
 from .model_pricing import estimate_span_cost
 from .span_store import estimate_size
 
+
 if TYPE_CHECKING:
     from ddapm_test_agent.agent import Agent
 
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _DECODED_SPANS_KEY = "_lapdog_llmobs_spans"
+_CONVERTED_KEYS_KEY = "_lapdog_otel_keys"
 
 
 def _deep_merge(source: Dict[str, Any], target: Dict[str, Any]) -> None:
@@ -137,6 +139,19 @@ def extract_fields_from_tags(tags: List[str]) -> Dict[str, str]:
         if key in fields_to_extract:
             result[key] = value
     return result
+
+
+def _span_identity(span: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """Use explicit trace and span IDs to identify a retry; missing IDs remain distinct."""
+    trace_id, span_id = span.get("trace_id"), span.get("span_id")
+    if any(
+        not isinstance(value, (str, int))
+        or isinstance(value, bool)
+        or str(value).strip() in ("", "0", "undefined")
+        for value in (trace_id, span_id)
+    ):
+        return None
+    return str(trace_id), str(span_id)
 
 
 DURATION_MULTIPLIERS = {
@@ -1547,14 +1562,19 @@ class InMemorySpanBackend:
         self.agent = agent
         self._locally_priced_spans: Set[int] = set()
         self._claude_hooks_api: Optional["ClaudeHooksAPI"] = None
+        self._converted_requests: Dict[Tuple[Optional[str], str, str], Any] = {}
 
     def get_llmobs_spans(self, token: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Get all LLMObs spans from stored requests."""
-        requests = self.agent._requests_by_session(token) if token else self.agent._requests
+        """Read the latest application spans by identity, plus coding-agent spans."""
+        requests = reversed(self.agent._requests_by_session(token)) if token else self.agent._requests
         all_spans: List[Dict[str, Any]] = []
+        positions: Dict[Tuple[Optional[str], str, str], int] = {}
 
         for req in requests:
-            if req.path in ("/evp_proxy/v2/api/v2/llmobs", "/evp_proxy/v4/api/v2/llmobs"):
+            if req.get(_DECODED_SPANS_KEY) is not None or req.path in (
+                "/evp_proxy/v2/api/v2/llmobs",
+                "/evp_proxy/v4/api/v2/llmobs",
+            ):
                 try:
                     data = self.agent._request_data(req)
                     content_type = req.content_type or ""
@@ -1567,7 +1587,17 @@ class InMemorySpanBackend:
                     for span in spans:
                         if estimate_span_cost(span):
                             self._locally_priced_spans.add(id(span))
-                    all_spans.extend(spans)
+                        identity = _span_identity(span)
+                        if identity is None:
+                            all_spans.append(span)
+                            continue
+                        key = (req.get("session_token"), *identity)
+                        previous = positions.get(key)
+                        if previous is None:
+                            positions[key] = len(all_spans)
+                            all_spans.append(span)
+                        else:
+                            all_spans[previous] = span
                     if decoded:
                         self.agent.add_request_bytes(req, sum(estimate_size(span) for span in spans))
                 except Exception as e:
@@ -1582,8 +1612,68 @@ class InMemorySpanBackend:
     def forget_requests(self, requests: List[Any]) -> None:
         """Release bookkeeping for decoded spans of requests the agent evicted."""
         for req in requests:
+            for key in req.get(_CONVERTED_KEYS_KEY, []):
+                if self._converted_requests.get(key) is req:
+                    del self._converted_requests[key]
             for span in req.get(_DECODED_SPANS_KEY) or []:
                 self._locally_priced_spans.discard(id(span))
+
+    def reset_converted_session(self, token: Optional[str]) -> None:
+        """Keep old captures, but prevent new exports from changing an earlier run."""
+        for key in list(self._converted_requests):
+            if key[0] == token:
+                del self._converted_requests[key]
+
+    def get_converted_span(self, token: Optional[str], trace_id: str, span_id: str) -> Optional[Dict[str, Any]]:
+        """Read one converted span from its retained request and session."""
+        owner = self._converted_requests.get((token, trace_id, span_id))
+        if owner is None:
+            return None
+        return next(
+            (span for span in owner[_DECODED_SPANS_KEY] if span["trace_id"] == trace_id and span["span_id"] == span_id),
+            None,
+        )
+
+    def get_converted_targets(self, token: Optional[str], targets: Set[Tuple[str, str]]) -> Dict[Tuple[str, str], str]:
+        """Find converted trace IDs by original OTel identity within one retained session."""
+        if not targets:
+            return {}
+        span_ids = {span_id for _, span_id in targets}
+        requests = {
+            id(owner): owner
+            for (session, _, span_id), owner in self._converted_requests.items()
+            if session == token and span_id in span_ids
+        }
+        resolved = {}
+        for request in requests.values():
+            for span in request.get(_DECODED_SPANS_KEY, []):
+                key = (span.get("apm_trace_id", ""), span["span_id"])
+                if key in targets:
+                    resolved[key] = span["trace_id"]
+        return resolved
+
+    def store_converted_spans(self, request: Request, spans: List[Dict[str, Any]]) -> None:
+        """Apply full replacements to request-backed storage and its memory budget."""
+        token = request.get("session_token")
+        for trace_id, span_id in [(span["trace_id"], span["span_id"]) for span in spans]:
+            key = (token, trace_id, span_id)
+            owner = self._converted_requests.pop(key, None)
+            if owner is None:
+                continue
+            previous = owner[_DECODED_SPANS_KEY]
+            dropped = [span for span in previous if (span["trace_id"], span["span_id"]) == (trace_id, span_id)]
+            owner[_DECODED_SPANS_KEY] = [span for span in previous if span not in dropped]
+            for span in dropped:
+                self._locally_priced_spans.discard(id(span))
+            self.agent.add_request_bytes(owner, -sum(estimate_size(span) for span in dropped))
+        if not spans:
+            return
+        request[_DECODED_SPANS_KEY] = spans
+        keys = [(token, span["trace_id"], span["span_id"]) for span in spans]
+        request[_CONVERTED_KEYS_KEY] = keys
+        for key in keys:
+            self._converted_requests[key] = request
+        self.agent.add_request_bytes(request, sum(estimate_size(span) for span in spans))
 
     def update_spans(self, update_data: bytes, content_type: str) -> int:
         """Update existing spans by span_id. Accepts same payload format as creation."""

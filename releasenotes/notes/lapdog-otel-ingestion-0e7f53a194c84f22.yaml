@@ -1,0 +1,8 @@
+---
+features:
+  - |
+    Lapdog now accepts OpenTelemetry application traces and maps GenAI,
+    OpenInference, and Langfuse attributes to LLM Observability spans for viewing
+    and forwarding. Send OTLP traces
+    to the local receiver over HTTP or gRPC, or directly to a self-hosted server
+    over HTTP.

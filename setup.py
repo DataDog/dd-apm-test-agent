@@ -44,6 +44,7 @@ setup(
         # which implements the v1.7.0 spec
         "opentelemetry-proto>1.33.0,<1.37.0",
         "protobuf>=3.19.0",
+        "googleapis-common-protos>=1.56.0",
         "grpcio>=1.66.2,<2.0",
         "pywin32; sys_platform == 'win32'",
         "distlib>=0.4.3; sys_platform == 'win32'",
