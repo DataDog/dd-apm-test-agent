@@ -1,0 +1,7 @@
+---
+features:
+  - |
+    Extend ``meta_struct["_llmobs"]`` trace extraction to v1 traces. A v1
+    payload carries the same struct as a msgpack bytes span attribute, and the
+    agent now synthesizes the equivalent EVP llmobs request for it, matching
+    the existing v0.4 behavior.

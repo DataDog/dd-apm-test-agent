@@ -12,6 +12,7 @@ from aiohttp import web
 import msgpack
 import pytest
 
+from ddapm_test_agent.trace import V1AnyValueKeys
 from ddapm_test_agent.trace import decode_v1
 from ddapm_test_agent.trace import trace_id
 
@@ -779,6 +780,42 @@ async def test_session_requests_synthesizes_llmobs_from_v04_meta_struct(
     assert event["trace_id"] == _LLMOBS_META_STRUCT_PAYLOAD["trace_id"]
     assert event["start_ns"] == 1_700_000_000_000_000_000
     assert event["status"] == "ok"
+    assert event["meta"]["span"]["kind"] == "llm"
+
+
+async def test_session_requests_synthesizes_llmobs_from_v1_meta_struct(agent, v04_reference_http_trace_payload_headers):
+    import base64
+
+    # A v1 ``_llmobs`` bytes attribute synthesizes the same EVP llmobs request as a v0.4 meta_struct span.
+    span = {
+        1: "weblog",
+        2: "openai.request",
+        3: "res",
+        4: 1234,
+        5: 0,
+        6: 1_700_000_000_000_000_000,
+        7: 250_000_000,
+        8: False,
+        9: ["_llmobs", V1AnyValueKeys.BYTES, msgpack.packb(_LLMOBS_META_STRUCT_PAYLOAD)],
+    }
+    chunk = {1: 1, 3: [], 4: [span], 6: bytes(16)}
+    resp = await agent.put(
+        "/v1.0/traces",
+        headers=v04_reference_http_trace_payload_headers,
+        data=msgpack.packb({11: [chunk]}),
+    )
+    assert resp.status == 200, await resp.text()
+
+    reqs = await (await agent.get("/test/session/requests")).json()
+    synthetic = [r for r in reqs if r["url"].endswith("/evp_proxy/v4/api/v2/llmobs")]
+    assert len(synthetic) == 1, reqs
+
+    events = json.loads(base64.b64decode(synthetic[0]["body"]))
+    assert len(events) == 1
+    event = events[0]["spans"][0]
+    assert event["span_id"] == "1234"
+    assert event["trace_id"] == _LLMOBS_META_STRUCT_PAYLOAD["trace_id"]
+    assert event["start_ns"] == 1_700_000_000_000_000_000
     assert event["meta"]["span"]["kind"] == "llm"
 
 
