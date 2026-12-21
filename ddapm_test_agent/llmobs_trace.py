@@ -1,8 +1,9 @@
 """LLMObs trace meta_struct extraction.
 
-When dd-trace-py ships LLMObs via ``meta_struct["_llmobs"]`` on v0.4 traces instead of
+When dd-trace-py ships LLMObs via ``meta_struct["_llmobs"]`` on kept traces instead of
 POSTing to ``/evp_proxy/.../llmobs``, these helpers rebuild SDK span events and writer
 envelopes so the agent can synthesize an equivalent EVP request at ingestion time.
+Both v0.4 and v1 traces feed these helpers, in the same decoded span shape.
 """
 
 import gzip

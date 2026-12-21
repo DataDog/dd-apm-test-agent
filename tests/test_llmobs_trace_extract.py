@@ -1,9 +1,13 @@
 """Unit tests for LLMObs ``meta_struct['_llmobs']`` extraction helpers."""
 
+import msgpack
+
 from ddapm_test_agent.llmobs_trace import LLMOBS_ROOT_PARENT_ID
 from ddapm_test_agent.llmobs_trace import LLMOBS_STRUCT_KEY
 from ddapm_test_agent.llmobs_trace import build_sdk_span_event
 from ddapm_test_agent.llmobs_trace import extract_llmobs_envelopes_from_v04_traces
+from ddapm_test_agent.trace import V1AnyValueKeys
+from ddapm_test_agent.trace import decode_v1
 
 
 def _apm_span(**overrides):
@@ -154,3 +158,51 @@ def test_extract_envelopes_skips_malformed_inputs():
     assert extract_llmobs_envelopes_from_v04_traces([[None, "not a span"]]) == []
     bad = {**_apm_span(), "meta_struct": {LLMOBS_STRUCT_KEY: "not a dict"}}
     assert extract_llmobs_envelopes_from_v04_traces([[bad]]) == []
+
+
+def test_extract_envelopes_from_decoded_v1_traces():
+    # A decoded v1 span yields the same envelope as an equivalent v0.4 span.
+    span = {
+        1: "weblog",
+        2: "openai.request",
+        3: "res",
+        4: 1234,
+        5: 0,
+        6: 1_700_000_000_000_000_000,
+        7: 250_000_000,
+        8: False,
+        9: [LLMOBS_STRUCT_KEY, V1AnyValueKeys.BYTES, msgpack.packb(_llmobs_data())],
+    }
+    chunk = {1: 1, 3: [], 4: [span], 6: bytes([0x64, 0x0C, 0xFD, 0xE2, 0, 0, 0, 0]) + (0xABC).to_bytes(8, "big")}
+    traces = decode_v1(msgpack.packb({11: [chunk]}))
+
+    envelopes = extract_llmobs_envelopes_from_v04_traces(traces)
+
+    assert len(envelopes) == 1
+    event = envelopes[0]["spans"][0]
+    assert event["span_id"] == "1234"
+    assert event["trace_id"] == "11111111111111111111111111111111"
+    # _dd.trace_id recombines the chunk trace id's high half with the span's low half.
+    assert event["_dd"]["trace_id"] == "640cfde2000000000000000000000abc"
+    assert event["start_ns"] == 1_700_000_000_000_000_000
+    assert event["duration"] == 250_000_000
+    assert event["tags"] == ["env:test", "error:0", "service:weblog"]
+
+
+def test_extract_envelopes_from_v1_chunk_level_llmobs():
+    # A chunk-level ``_llmobs`` attribute yields one envelope per span in the chunk.
+    spans = [
+        {1: "weblog", 2: "s", 3: "r", 4: 1, 5: 0, 6: 1, 7: 1, 8: False},
+        {1: "weblog", 2: "s", 3: "r", 4: 2, 5: 1, 6: 2, 7: 1, 8: False},
+    ]
+    chunk = {
+        1: 1,
+        3: [LLMOBS_STRUCT_KEY, V1AnyValueKeys.BYTES, msgpack.packb(_llmobs_data())],
+        4: spans,
+        6: bytes(16),
+    }
+    traces = decode_v1(msgpack.packb({11: [chunk]}))
+
+    envelopes = extract_llmobs_envelopes_from_v04_traces(traces)
+
+    assert {e["spans"][0]["span_id"] for e in envelopes} == {"1", "2"}

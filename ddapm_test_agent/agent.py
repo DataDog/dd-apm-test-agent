@@ -857,7 +857,7 @@ class Agent:
         return keys
 
     def _store_synthetic_llmobs_requests(self, source: Request, traces: v04TracePayload) -> None:
-        """Synthesize a single EVP llmobs request from a v0.4 payload's ``meta_struct['_llmobs']``.
+        """Synthesize a single EVP llmobs request from a v0.4 or v1 payload's ``meta_struct['_llmobs']``.
 
         dd-trace-py can ship LLMObs spans via ``meta_struct['_llmobs']`` on kept agent-proxy
         traces instead of POSTing to ``/evp_proxy/.../llmobs``. Injecting an equivalent stored
@@ -1448,16 +1448,18 @@ class Agent:
             try:
                 if version == "v0.4":
                     traces = self._decode_v04_traces(request)
-                    try:
-                        self._store_synthetic_llmobs_requests(request, traces)
-                    except Exception as exc:
-                        log.debug("Failed to synthesize llmobs EVP request from v0.4 meta_struct: %s", exc)
                 elif version == "v0.5":
                     traces = self._decode_v05_traces(request)
                 elif version == "v0.7":
                     traces = self._decode_v07_traces(request)
                 elif version == "v1":
                     traces = self._decode_v1_traces(request)
+                # v0.4 and v1 payloads both carry meta_struct['_llmobs'] on kept spans.
+                if version in ("v0.4", "v1"):
+                    try:
+                        self._store_synthetic_llmobs_requests(request, traces)
+                    except Exception as exc:
+                        log.debug("Failed to synthesize llmobs EVP request from %s meta_struct: %s", version, exc)
                 log.info(
                     "received trace for token %r payload with %r trace chunks",
                     token,
