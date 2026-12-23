@@ -965,6 +965,10 @@ def _convert_v1_span(span: Any, string_table: List[str]) -> Span:
             else:
                 raise TypeError("Unknown span kind %r." % v)
 
+    # A v1 payload omits an empty service instead of sending "".
+    if "service" not in v4Span:
+        v4Span["service"] = ""
+
     if "meta" not in v4Span or v4Span["meta"] is None:
         v4Span["meta"] = {}
     if env != "":
