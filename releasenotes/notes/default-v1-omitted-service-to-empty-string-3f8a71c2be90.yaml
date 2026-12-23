@@ -1,0 +1,6 @@
+---
+fixes:
+  - |
+    Decode v1 trace payloads with an omitted (empty) service into a
+    ``service: ""`` span attribute, matching the behavior of equivalent
+    ``v0.4`` payloads.
