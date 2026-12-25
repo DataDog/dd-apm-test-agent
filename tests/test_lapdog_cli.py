@@ -15,6 +15,7 @@ from lapdog.cli import pi as cli_pi
 from lapdog.cli import runtime as cli_runtime
 from lapdog.cli import tags as cli_tags
 
+
 cli_main = importlib.import_module("lapdog.cli.main")
 
 
@@ -849,6 +850,65 @@ def test_lapdog_plugin_installed_missing_entry(monkeypatch, tmp_path):
     assert cli_claude._lapdog_claude_code_plugin_installed() is False
 
 
+def test_lapdog_plugin_installed_global_scope(monkeypatch, tmp_path):
+    monkeypatch.setattr(cli_claude.Path, "home", classmethod(lambda cls: tmp_path))
+    _write_installed_plugins(tmp_path, {cli_claude.LAPDOG_PLUGIN_NAME: [{"scope": "global"}]})
+    assert cli_claude._lapdog_claude_code_plugin_installed() is True
+
+
+def test_lapdog_plugin_installed_project_scope_matches_cwd(monkeypatch, tmp_path):
+    repo = tmp_path / "repo-a"
+    repo.mkdir()
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(cli_claude.Path, "home", classmethod(lambda cls: tmp_path))
+    _write_installed_plugins(
+        tmp_path,
+        {cli_claude.LAPDOG_PLUGIN_NAME: [{"scope": "project", "projectPath": str(repo)}]},
+    )
+    assert cli_claude._lapdog_claude_code_plugin_installed() is True
+
+
+def test_lapdog_plugin_installed_project_scope_non_matching_cwd(monkeypatch, tmp_path):
+    other_repo = tmp_path / "repo-other"
+    other_repo.mkdir()
+    cwd = tmp_path / "repo-here"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.setattr(cli_claude.Path, "home", classmethod(lambda cls: tmp_path))
+    _write_installed_plugins(
+        tmp_path,
+        {cli_claude.LAPDOG_PLUGIN_NAME: [{"scope": "project", "projectPath": str(other_repo)}]},
+    )
+    assert cli_claude._lapdog_claude_code_plugin_installed() is False
+
+
+def test_lapdog_plugin_installed_local_scope_parent_project_path(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    subdir = repo / "nested"
+    subdir.mkdir(parents=True)
+    monkeypatch.chdir(subdir)
+    monkeypatch.setattr(cli_claude.Path, "home", classmethod(lambda cls: tmp_path))
+    _write_installed_plugins(
+        tmp_path,
+        {cli_claude.LAPDOG_PLUGIN_NAME: [{"scope": "local", "projectPath": str(repo)}]},
+    )
+    assert cli_claude._lapdog_claude_code_plugin_installed() is True
+
+
+def test_lapdog_plugin_installed_local_scope_unrelated_project_path(monkeypatch, tmp_path):
+    unrelated = tmp_path / "elsewhere"
+    unrelated.mkdir()
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.setattr(cli_claude.Path, "home", classmethod(lambda cls: tmp_path))
+    _write_installed_plugins(
+        tmp_path,
+        {cli_claude.LAPDOG_PLUGIN_NAME: [{"scope": "local", "projectPath": str(unrelated)}]},
+    )
+    assert cli_claude._lapdog_claude_code_plugin_installed() is False
+
+
 def test_ensure_lapdog_claude_code_plugin_installed_noop_when_present(monkeypatch):
     monkeypatch.setattr(cli_claude, "_lapdog_claude_code_plugin_installed", lambda: True)
     with mock.patch("lapdog.cli.claude.subprocess.run") as run:
@@ -865,7 +925,14 @@ def test_ensure_lapdog_claude_code_plugin_installed_runs_both_commands(monkeypat
     args0 = run.call_args_list[0].args[0]
     args1 = run.call_args_list[1].args[0]
     assert args0 == ["/usr/local/bin/claude", "plugin", "marketplace", "add", cli_claude.LAPDOG_MARKETPLACE_SOURCE]
-    assert args1 == ["/usr/local/bin/claude", "plugin", "install", cli_claude.LAPDOG_PLUGIN_NAME]
+    assert args1 == [
+        "/usr/local/bin/claude",
+        "plugin",
+        "install",
+        cli_claude.LAPDOG_PLUGIN_NAME,
+        "--scope",
+        cli_claude.LAPDOG_PLUGIN_INSTALL_SCOPE,
+    ]
 
 
 def test_ensure_lapdog_claude_code_plugin_installed_skips_without_claude_binary(monkeypatch):
