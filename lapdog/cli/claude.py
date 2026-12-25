@@ -20,10 +20,36 @@ from lapdog.cli.runtime import ensure_lapdog_running
 
 LAPDOG_PLUGIN_NAME = "lapdog@lapdog"
 LAPDOG_MARKETPLACE_SOURCE = "DataDog/dd-apm-test-agent"
+LAPDOG_PLUGIN_INSTALL_SCOPE = "user"
+
+
+def _plugin_project_path_applies(project_path: str, cwd: Optional[Path] = None) -> bool:
+    """Return True when ``project_path`` is the cwd or an ancestor of it."""
+    cwd = cwd or Path.cwd()
+    try:
+        project = Path(project_path).resolve()
+        current = cwd.resolve()
+    except OSError:
+        return False
+    return current == project or project in current.parents
+
+
+def _plugin_install_record_applies(record: object, cwd: Optional[Path] = None) -> bool:
+    if not isinstance(record, dict):
+        return False
+    scope = str(record.get("scope") or "").lower()
+    if scope in ("user", "global"):
+        return True
+    if scope in ("project", "local"):
+        project_path = record.get("projectPath")
+        if not isinstance(project_path, str) or not project_path:
+            return False
+        return _plugin_project_path_applies(project_path, cwd=cwd)
+    return False
 
 
 def _lapdog_claude_code_plugin_installed() -> bool:
-    """Return True if the lapdog Claude Code plugin is installed for this user."""
+    """Return True if the lapdog Claude Code plugin applies to the current working directory."""
     installed_path = Path.home() / ".claude" / "plugins" / "installed_plugins.json"
     if not installed_path.exists():
         return False
@@ -32,7 +58,10 @@ def _lapdog_claude_code_plugin_installed() -> bool:
             data = json.load(f)
     except (OSError, json.JSONDecodeError):
         return False
-    return bool(LAPDOG_PLUGIN_NAME in (data.get("plugins") or {}))
+    entries = (data.get("plugins") or {}).get(LAPDOG_PLUGIN_NAME) or []
+    if not isinstance(entries, list):
+        return False
+    return any(_plugin_install_record_applies(entry) for entry in entries)
 
 
 def _ensure_lapdog_claude_code_plugin_installed() -> None:
@@ -47,7 +76,7 @@ def _ensure_lapdog_claude_code_plugin_installed() -> None:
     print("[lapdog] Installing Claude Code plugin 'lapdog'...", file=sys.stderr)
     commands = [
         [claude_bin, "plugin", "marketplace", "add", LAPDOG_MARKETPLACE_SOURCE],
-        [claude_bin, "plugin", "install", LAPDOG_PLUGIN_NAME],
+        [claude_bin, "plugin", "install", LAPDOG_PLUGIN_NAME, "--scope", LAPDOG_PLUGIN_INSTALL_SCOPE],
     ]
     for cmd in commands:
         try:
@@ -63,7 +92,7 @@ def _ensure_lapdog_claude_code_plugin_installed() -> None:
                 "but Claude Code hook events (tool calls, prompts, sessions, permissions) "
                 "will not. Install manually:\n"
                 f"          claude plugin marketplace add {LAPDOG_MARKETPLACE_SOURCE}\n"
-                f"          claude plugin install {LAPDOG_PLUGIN_NAME}",
+                f"          claude plugin install {LAPDOG_PLUGIN_NAME} --scope {LAPDOG_PLUGIN_INSTALL_SCOPE}",
                 file=sys.stderr,
             )
             return
@@ -79,7 +108,7 @@ def _uninstall_lapdog_claude_code_plugin() -> None:
         return
 
     commands = [
-        [claude_bin, "plugin", "uninstall", LAPDOG_PLUGIN_NAME],
+        [claude_bin, "plugin", "uninstall", LAPDOG_PLUGIN_NAME, "--scope", LAPDOG_PLUGIN_INSTALL_SCOPE],
         [claude_bin, "plugin", "marketplace", "remove", LAPDOG_MARKETPLACE_SOURCE],
     ]
     for cmd in commands:
@@ -94,7 +123,7 @@ def _uninstall_lapdog_claude_code_plugin() -> None:
             print(
                 "[lapdog] Failed to uninstall 'lapdog' Claude Code plugin "
                 "Uninstall manually:\n"
-                f"          claude plugin uninstall {LAPDOG_PLUGIN_NAME}",
+                f"          claude plugin uninstall {LAPDOG_PLUGIN_NAME} --scope {LAPDOG_PLUGIN_INSTALL_SCOPE}",
                 file=sys.stderr,
             )
             return
